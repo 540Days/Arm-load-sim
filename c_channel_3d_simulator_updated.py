@@ -23,12 +23,12 @@ Important limitations:
 Install:
     python -m pip install PyNiteFEA trimesh numpy matplotlib pillow
 
-Run (put this script beside "C-Channel (Configurable).stl"):
+Run (put this script beside "robot_arm.stl"):
     python c_channel_3d_simulator.py
 
 Optional:
     python c_channel_3d_simulator.py --show
-    python c_channel_3d_simulator.py --stl "/path/to/model.stl"
+    python c_channel_3d_simulator.py --stl "/path/to/robot_arm.stl" --units mm
 """
 
 import argparse
@@ -189,9 +189,11 @@ def save_csv(results, output_path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--stl", default="C-Channel (Configurable).stl",
-        help="Path to STL file (default: C-Channel (Configurable).stl)"
+        "--stl", default="robot_arm.stl",
+        help="Path to STL file (default: robot_arm.stl)"
     )
+    parser.add_argument("--units", choices=("auto", "mm", "m"), default="auto",
+                        help="STL coordinate units; auto treats dimensions over 10 as mm")
     parser.add_argument("--output", default="c_channel_simulation.gif")
     parser.add_argument("--frames", type=int, default=None)
     parser.add_argument("--fps", type=int, default=GIF_FPS)
@@ -219,10 +221,27 @@ def main():
 
     vertices = np.asarray(mesh.vertices, dtype=float).copy()
     faces = np.asarray(mesh.faces, dtype=int)
-    bounds = mesh.bounds
-    extents = mesh.extents
+    raw_extents = np.asarray(mesh.extents, dtype=float)
 
-    # The supplied STL is oriented along Y. Its cross-section spans X and Z.
+    # STL files do not store units. Auto assumes mm if the longest dimension
+    # exceeds 10; override with --units mm or --units m when needed.
+    if args.units == "mm" or (args.units == "auto" and raw_extents.max() > 10):
+        unit_scale = 0.001
+        units_used = "mm (converted to metres)"
+    else:
+        unit_scale = 1.0
+        units_used = "m"
+
+    vertices *= unit_scale
+    extents = raw_extents * unit_scale
+
+    # Coordinate convention: length along +Y, width along X, section depth
+    # along Z. Move the proximal end to the shoulder and centre the section.
+    raw_bounds = mesh.bounds.copy()
+    vertices[:, 0] -= (raw_bounds[0, 0] + raw_bounds[1, 0]) * 0.5 * unit_scale
+    vertices[:, 2] -= (raw_bounds[0, 2] + raw_bounds[1, 2]) * 0.5 * unit_scale
+    vertices[:, 1] -= raw_bounds[0, 1] * unit_scale
+
     arm_length = float(extents[1])
     flange_width = float(extents[0])
     section_depth = float(extents[2])
@@ -243,7 +262,8 @@ def main():
     angles = np.linspace(START_ANGLE_DEG, END_ANGLE_DEG, frames)
 
     print(f"Loaded STL: {stl_path}")
-    print(f"STL extents (model units): X={extents[0]:.5f}, "
+    print(f"STL units interpreted as: {units_used}")
+    print(f"STL extents (m): X={extents[0]:.5f}, "
           f"Y={extents[1]:.5f}, Z={extents[2]:.5f}")
     print(f"Using arm length: {arm_length:.4f} m")
     print(f"Using approximate section width/depth: "
@@ -263,13 +283,14 @@ def main():
     print(f"Solved {len(results)} poses in {elapsed:.2f} s "
           f"({elapsed / len(results) * 1000:.1f} ms/pose)")
     print(f"{'Angle':>7} {'Torque (N m)':>14} {'Stress (MPa)':>14} "
-          f"{'Safety factor':>14} {'Tip defl. (mm)':>15}")
+          f"{'Safety factor':>14} {'Tip defl. (mm)':>15} {'Verdict':>10}")
     for r in results:
-        if abs(r["angle_deg"] % 10) < 1e-6 or r is results[-1]:
+        if abs(r["angle_deg"] - round(r["angle_deg"] / 10) * 10) < 1e-6 or r is results[-1]:
             sf = min(r["safety_factor"], 999)
+            verdict = "FAIL" if r["safety_factor"] < 1.0 else "PASS"
             print(f"{r['angle_deg']:6.1f}° {r['motor_torque']:14.3f} "
                   f"{r['max_stress']/1e6:14.3f} {sf:14.2f} "
-                  f"{r['tip_deflection']*1000:15.3f}")
+                  f"{r['tip_deflection']*1000:15.3f} {verdict:>10}")
 
     save_csv(results, "c_channel_results.csv")
     print("Saved results: c_channel_results.csv")
