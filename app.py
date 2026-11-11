@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-import ___ as sim        # START HERE: the name of your simulator file, without .py
+import c_channel_3d_simulator as sim        # START HERE: the name of your simulator file, without .py
 
 ___ = None               # placeholder for the blanks. Replace every ___.
 
@@ -58,7 +58,7 @@ class MainWindow(QMainWindow):
         self.input_form = QFormLayout()
         # Example (done for you). One line per input:
         self.load_g = self.add_number(self.input_form, "Load at tip", " g",
-                                      self.defaults.load_mass * 1000, step=50)
+                                      self.defaults.LOAD_MASS * 1000, step=50)
         # TODO 2a: one line for each other input a teammate would know.
         #   Which unit will THEY think in? (Look at the example: grams, not kg.)
 
@@ -131,12 +131,19 @@ class MainWindow(QMainWindow):
 
     def import_arm(self):
         # TODO 1a: load the arm with your simulator.
-        self.arm = sim.load_arm(___)
+        self.arm = sim.load_arm(self.stl_path)
 
         # TODO 1c: what should a teammate see to know the import worked?
         #   (What did your simulator measure from the STL? In which units?)
-        self.arm_info.setText(___)
+        self.arm_info.setText(
+        f"Successfully imported: {self.arm['stl_path'].name}\n"
+        f"Units: {self.arm['units_used']}\n"
+        f"Arm length: {self.arm['arm_length']:.3f} m\n"
+        f"Width: {self.arm['flange_width']:.3f} m\n"
+        f"Depth: {self.arm['section_depth']:.3f} m"
+)
         self.say("Arm imported.")
+        print(self.arm)
 
     # ------------------------------------------------------------------
     # 2. INPUTS + RUN
@@ -145,35 +152,57 @@ class MainWindow(QMainWindow):
         """Window -> Inputs. The ONLY place where units get converted."""
         return sim.Inputs(
             stl_path=self.stl_path,
-            load_mass=self.load_g.value() / ___,       # grams -> ?
+            load_mass=self.load_g.value() / 1000,       # grams -> kg
             # TODO 2a (continued): one line per input you added
         )
 
     def on_run(self):
-        if self.arm is None:
-            self.say("Import an arm first (section 1).")
-            return
-        self.inputs = self.read_inputs()
+        try:
+            self.inputs = self.read_inputs()
 
-        # TODO 2c: which inputs mean we CAN'T solve, and which only look suspicious?
-        #   Can't solve -> QMessageBox.critical(self, "title", "message") and return.
-        #   Suspicious  -> warn, but still run.
+            if self.arm is None:
+                raise ValueError("Please import an STL file first.")
 
-        # TODO 2b: run the simulation.
-        start = time.perf_counter()
-        self.results = sim.run_simulation(___)
-        self.say(f"Solved {len(self.results)} poses in {time.perf_counter() - start:.2f} s")
-        self.show_results()
+            self.results = sim.run_simulation(self.arm, self.inputs)
+            self.show_results()
+
+        except Exception as e:
+        #    QMessageBox.critical(self, "Simulation Error", str(e))
+            print("Simulation Error")
+        # #if self.arm is None:
+        #     self.say("Import an arm first (section 1).")
+        #     return
+        # self.inputs = self.read_inputs()
+
+        # # TODO 2c: which inputs mean we CAN'T solve, and which only look suspicious?
+        # #   Can't solve -> QMessageBox.critical(self, "title", "message") and return.
+        # #   Suspicious  -> warn, but still run.
+
+        # # TODO 2b: run the simulation.
+        # start = time.perf_counter()
+        # self.results = sim.run_simulation(self.arm, self.inputs)
+        # self.say(f"Solved {len(self.results)} poses in {time.perf_counter() - start:.2f} s")
+        # self.show_results()
 
     def show_results(self):
         # TODO 2d: what should a teammate see FIRST after pressing Run?
-        self.verdict.setText(___)
+        max_torque = max(r["motor_torque"] for r in self.results)
+        min_sf = min(r["safety_factor"] for r in self.results)
+
+        if min_sf < 1:
+            verdict = "FAIL — Estimated structural limit exceeded"
+        elif max_torque > sim.MOTOR_CAPACITY_NM * sim.GEAR_RATIO:
+            verdict = "STALL — Required torque exceeds motor capacity"
+        else:
+            verdict = "OK — Within estimated limits"
+
+        self.verdict.setText(verdict)
 
         self.table.setRowCount(len(self.results))
         for i, r in enumerate(self.results):
             self.table.setItem(i, 0, QTableWidgetItem(f"{r['angle_deg']}"))
-            self.table.setItem(i, 1, QTableWidgetItem(f"{___:.2f}"))
-            self.table.setItem(i, 2, QTableWidgetItem(f"{___:.2f}"))
+            self.table.setItem(i, 1, QTableWidgetItem(f"{r['motor_torque']:.2f}"))
+            self.table.setItem(i, 2, QTableWidgetItem(f"{r['safety_factor']:.2f}"))
 
     # ------------------------------------------------------------------
     # 3. REPORT

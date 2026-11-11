@@ -54,6 +54,26 @@ from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
 # -------------------- Inputs / approximate placeholders --------------------
 
+class Inputs:
+    GRAVITY = 9.81
+    LOAD_MASS = 1.0                  # kg payload at the tip
+    E_ALUMINIUM = 70e9               # Pa
+    G_ALUMINIUM = 26e9               # Pa
+    NU_ALUMINIUM = 0.33
+    RHO_ALUMINIUM = 2680             # kg/m^3
+    YIELD_ALUMINIUM = 190e6          # Pa (approximate placeholder)
+
+    MOTOR_CAPACITY_NM = 11.0         # N·m; placeholder, verify real motor/gearbox data
+    GEAR_RATIO = 1.0
+
+    START_ANGLE_DEG = 0
+    END_ANGLE_DEG = 90
+    ANGLE_STEP_DEG = 2
+    GIF_FPS = 12
+    def __init__(self, stl_path=None, load_mass=LOAD_MASS):
+            self.stl_path = stl_path
+            self.load_mass = load_mass
+
 GRAVITY = 9.81
 LOAD_MASS = 1.0                  # kg payload at the tip
 E_ALUMINIUM = 70e9               # Pa
@@ -146,6 +166,34 @@ def analyse_pose(angle_deg, arm_length, area, iy, iz, j_torsion,
         "tip_deflection": tip_deflection,
     }
 
+def run_simulation(arm, inputs):
+    if FEModel3D is None:
+        raise RuntimeError("PyNiteFEA is not installed.")
+
+    area, iy, iz, j_torsion = c_channel_properties(
+        web_h=arm["section_depth"],
+        flange_w=arm["flange_width"],
+        t=WALL_THICKNESS
+    )
+
+    angles = np.linspace(START_ANGLE_DEG, END_ANGLE_DEG, 45)
+
+    results = []
+
+    for angle in angles:
+        result = analyse_pose(
+            float(angle),
+            arm["arm_length"],
+            area,
+            iy,
+            iz,
+            j_torsion,
+            inputs.LOAD_MASS,
+            arm["section_depth"]
+        )
+        results.append(result)
+
+    return results
 
 def rotate_vertices(vertices, angle_deg, pivot):
     """
@@ -185,6 +233,59 @@ def save_csv(results, output_path):
         writer.writeheader()
         writer.writerows(results)
 
+    
+def load_arm(stl, units="auto"):
+    stl_path = Path(stl)
+
+    if not stl_path.exists():
+        raise FileNotFoundError(f"Cannot find STL: {stl_path}")
+
+    mesh = trimesh.load_mesh(stl_path, force="mesh")
+
+    if not isinstance(mesh, trimesh.Trimesh) or len(mesh.faces) == 0:
+        raise ValueError("Could not load a triangular mesh from the STL.")
+
+    vertices = np.asarray(mesh.vertices, dtype=float).copy()
+    faces = np.asarray(mesh.faces, dtype=int)
+    raw_extents = np.asarray(mesh.extents, dtype=float)
+
+    # STL files do not store their units.
+    if units == "mm" or (units == "auto" and raw_extents.max() > 10):
+        unit_scale = 0.001
+        units_used = "mm (converted to metres)"
+    else:
+        unit_scale = 1.0
+        units_used = "m"
+
+    vertices *= unit_scale
+    extents = raw_extents * unit_scale
+
+    raw_bounds = mesh.bounds.copy()
+
+    # Coordinate convention: length along Y, width X, depth Z.
+    vertices[:, 0] -= (raw_bounds[0, 0] + raw_bounds[1, 0]) * 0.5 * unit_scale
+    vertices[:, 2] -= (raw_bounds[0, 2] + raw_bounds[1, 2]) * 0.5 * unit_scale
+    vertices[:, 1] -= raw_bounds[0, 1] * unit_scale
+
+    arm_length = float(extents[1])
+    flange_width = float(extents[0])
+    section_depth = float(extents[2])
+
+    if min(arm_length, flange_width, section_depth) <= 0:
+        raise ValueError("The STL has invalid or zero dimensions.")
+
+    return {
+        "stl_path": stl_path,
+        "mesh": mesh,
+        "vertices": vertices,
+        "faces": faces,
+        "extents": extents,
+        "units_used": units_used,
+        "arm_length": arm_length,
+        "flange_width": flange_width,
+        "section_depth": section_depth,
+    }
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -203,51 +304,35 @@ def main():
                         help="Open the animation window after saving")
     args = parser.parse_args()
 
-    stl_path = Path(args.stl)
-    if not stl_path.exists():
-        raise FileNotFoundError(
-            f"Cannot find STL: {stl_path}\n"
-            "Put it beside this script or run with --stl '/full/path/file.stl'."
-        )
+    arm = load_arm(args.stl, args.units)
+    stl_path = arm["stl_path"]
+    mesh = arm["mesh"]
+    vertices = arm["vertices"]
+    faces = arm["faces"]
+    extents = arm["extents"]
+    units_used = arm["units_used"]
+
+    arm_length = arm["arm_length"]
+    flange_width = arm["flange_width"]
+    section_depth = arm["section_depth"]
+
     if FEModel3D is None:
         raise SystemExit(
             "PyNiteFEA is not installed. Install dependencies with:\n"
             "python -m pip install PyNiteFEA trimesh numpy matplotlib pillow"
         )
 
-    mesh = trimesh.load_mesh(stl_path, force="mesh")
-    if not isinstance(mesh, trimesh.Trimesh) or len(mesh.faces) == 0:
-        raise ValueError("Could not load a triangular mesh from the STL.")
+    # mesh = trimesh.load_mesh(stl_path, force="mesh")
+    # if not isinstance(mesh, trimesh.Trimesh) or len(mesh.faces) == 0:
+    #     raise ValueError("Could not load a triangular mesh from the STL.")
 
-    vertices = np.asarray(mesh.vertices, dtype=float).copy()
-    faces = np.asarray(mesh.faces, dtype=int)
-    raw_extents = np.asarray(mesh.extents, dtype=float)
+    # vertices = np.asarray(mesh.vertices, dtype=float).copy()
+    # faces = np.asarray(mesh.faces, dtype=int)
+    # raw_extents = np.asarray(mesh.extents, dtype=float)
 
     # STL files do not store units. Auto assumes mm if the longest dimension
     # exceeds 10; override with --units mm or --units m when needed.
-    if args.units == "mm" or (args.units == "auto" and raw_extents.max() > 10):
-        unit_scale = 0.001
-        units_used = "mm (converted to metres)"
-    else:
-        unit_scale = 1.0
-        units_used = "m"
-
-    vertices *= unit_scale
-    extents = raw_extents * unit_scale
-
-    # Coordinate convention: length along +Y, width along X, section depth
-    # along Z. Move the proximal end to the shoulder and centre the section.
-    raw_bounds = mesh.bounds.copy()
-    vertices[:, 0] -= (raw_bounds[0, 0] + raw_bounds[1, 0]) * 0.5 * unit_scale
-    vertices[:, 2] -= (raw_bounds[0, 2] + raw_bounds[1, 2]) * 0.5 * unit_scale
-    vertices[:, 1] -= raw_bounds[0, 1] * unit_scale
-
-    arm_length = float(extents[1])
-    flange_width = float(extents[0])
-    section_depth = float(extents[2])
-    if arm_length <= 0 or flange_width <= 0 or section_depth <= 0:
-        raise ValueError("The STL has invalid or zero dimensions.")
-
+    
     # Use measured outer dimensions, but approximate wall thickness separately.
     area, iy, iz, j_torsion = c_channel_properties(
         web_h=section_depth,
@@ -256,10 +341,13 @@ def main():
     )
 
     load_mass = args.load
-    frames = args.frames or (
-        int((END_ANGLE_DEG - START_ANGLE_DEG) / ANGLE_STEP_DEG) + 1
-    )
-    angles = np.linspace(START_ANGLE_DEG, END_ANGLE_DEG, frames)
+    frames = args.frames or (int((END_ANGLE_DEG - START_ANGLE_DEG) // ANGLE_STEP_DEG) + 1)
+    angles = np.linspace(START_ANGLE_DEG, END_ANGLE_DEG, 45)
+    
+
+    
+    print("Angles:", angles)
+    print("Number of angles:", len(angles))
 
     print(f"Loaded STL: {stl_path}")
     print(f"STL units interpreted as: {units_used}")
@@ -285,7 +373,7 @@ def main():
     print(f"{'Angle':>7} {'Torque (N m)':>14} {'Stress (MPa)':>14} "
           f"{'Safety factor':>14} {'Tip defl. (mm)':>15} {'Verdict':>10}")
     for r in results:
-        if abs(r["angle_deg"] - round(r["angle_deg"] / 10) * 10) < 1e-6 or r is results[-1]:
+        if True:
             sf = min(r["safety_factor"], 999)
             verdict = "FAIL" if r["safety_factor"] < 1.0 else "PASS"
             print(f"{r['angle_deg']:6.1f}° {r['motor_torque']:14.3f} "
