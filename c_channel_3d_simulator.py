@@ -12,6 +12,70 @@ except ImportError:
 
 # -------------------- Settings --------------------
 
+# -------------------- Coordinate Systems --------------------
+
+# Coordinate transformation from STL/viewport coordinates to simulation
+# coordinates used by the single-beam PyNite model.
+# STL / viewport: X = width, Y = length, Z = depth
+# Simulation:     X = arm length, Y = vertical (gravity), Z = rotation axis
+COORDINATE_TRANSFORM = np.array([
+    [0, 1, 0],
+    [-1, 0, 0],
+    [0, 0, 1]
+])
+
+# -------------------- Material Database --------------------
+
+MATERIALS = {
+    "Aluminium 6061-T6": {
+        "E": 69e9,
+        "G": 26e9,
+        "nu": 0.33,
+        "density": 2700,
+        "yield": 276e6,
+    },
+
+    "Aluminium 7075-T6": {
+        "E": 71.7e9,
+        "G": 26.9e9,
+        "nu": 0.33,
+        "density": 2810,
+        "yield": 503e6,
+    },
+
+    "Mild Steel": {
+        "E": 200e9,
+        "G": 77e9,
+        "nu": 0.30,
+        "density": 7850,
+        "yield": 250e6,
+    },
+
+    "Stainless Steel 304": {
+        "E": 193e9,
+        "G": 74e9,
+        "nu": 0.29,
+        "density": 8000,
+        "yield": 215e6,
+    },
+
+    "Titanium Ti-6Al-4V": {
+        "E": 114e9,
+        "G": 42e9,
+        "nu": 0.34,
+        "density": 4430,
+        "yield": 880e6,
+    },
+
+    "ABS Plastic": {
+        "E": 2e9,
+        "G": 0.7e9,
+        "nu": 0.35,
+        "density": 1040,
+        "yield": 40e6,
+    },
+}
+
 class Inputs:
     GRAVITY = 9.81
     LOAD_MASS = 1.0
@@ -36,7 +100,8 @@ class Inputs:
         stl_path=None,
         load_mass=None,
         pivot_position=(0, 0, 0),
-        payload_position=None
+        payload_position=None,
+        material="Aluminium 6061-T6"
     ):
         self.stl_path = stl_path
 
@@ -51,6 +116,14 @@ class Inputs:
             None if payload_position is None
             else np.array(payload_position, dtype=float)
         )
+
+        if material not in MATERIALS:
+            raise ValueError(f"Unknown material: {material}")
+
+        self.material_name = material
+        self.material = MATERIALS[material].copy()
+
+
 
 
 # Keep these names available for compatibility with app.py
@@ -120,6 +193,79 @@ def load_arm(stl, units="auto"):
     }
 
 
+def _ray_triangle_intersections(orig, direction, vertices, faces):
+    """Vectorised Möller–Trumbore ray/triangle intersection.
+
+    Returns an array of intersection distances along the ray for each face.
+    Non-hits are returned as ``np.inf``.
+    """
+    v0 = vertices[faces[:, 0]]
+    v1 = vertices[faces[:, 1]]
+    v2 = vertices[faces[:, 2]]
+
+    edge1 = v1 - v0
+    edge2 = v2 - v0
+    h = np.cross(direction, edge2)
+    a = np.sum(edge1 * h, axis=1)
+
+    # Avoid parallel rays and division by zero
+    valid = np.abs(a) > 1e-12
+    distances = np.full(len(faces), np.inf, dtype=float)
+
+    if not np.any(valid):
+        return distances
+
+    f = 1.0 / a[valid]
+    s = orig - v0[valid]
+    u = f * np.sum(s * h[valid], axis=1)
+
+    u_ok = (u >= 0.0) & (u <= 1.0)
+    if not np.any(u_ok):
+        return distances
+
+    valid_idx = np.nonzero(valid)[0][u_ok]
+    q = np.cross(s[u_ok], edge1[valid][u_ok])
+    v = f[u_ok] * np.sum(direction * q, axis=1)
+
+    v_ok = (v >= 0.0) & (u[u_ok] + v <= 1.0)
+    if not np.any(v_ok):
+        return distances
+
+    hit_idx = valid_idx[v_ok]
+    t = f[u_ok][v_ok] * np.sum(edge2[valid][u_ok][v_ok] * q[v_ok], axis=1)
+    distances[hit_idx] = np.where(t > 1e-12, t, np.inf)
+    return distances
+
+
+def ray_intersect_arm(arm, origin, direction):
+    """Return the nearest world-space intersection of a ray with the arm mesh.
+
+    The ray is defined in the same STL/viewport coordinate system used by
+    ``arm["vertices"]``.  If the ray does not intersect the mesh, ``None`` is
+    returned.
+    """
+    if arm is None or "vertices" not in arm or "faces" not in arm:
+        return None
+
+    vertices = arm["vertices"]
+    faces = arm["faces"]
+    if len(vertices) == 0 or len(faces) == 0:
+        return None
+
+    origin = np.asarray(origin, dtype=float)
+    direction = np.asarray(direction, dtype=float)
+    norm = np.linalg.norm(direction)
+    if norm < 1e-12:
+        return None
+    direction = direction / norm
+
+    distances = _ray_triangle_intersections(origin, direction, vertices, faces)
+    nearest = np.argmin(distances)
+    if distances[nearest] == np.inf:
+        return None
+    return origin + distances[nearest] * direction
+
+
 # -------------------- Structural Analysis --------------------
 
 def c_channel_properties(web_h, flange_w, t):
@@ -155,7 +301,8 @@ def analyse_pose(
     payload_position,
     area, iy, iz, j,
     load_mass,
-    depth
+    depth,
+    material
 ):
     if FEModel3D is None:
         raise RuntimeError("PyNiteFEA is not installed.")
@@ -167,17 +314,8 @@ def analyse_pose(
     pivot = np.asarray(pivot_position, dtype=float)
     payload = np.asarray(payload_position, dtype=float)
     # Convert STL coordinates into simulation coordinates.
-    # STL: X = width, Y = length, Z = depth
-    # Simulation: X = arm length, Y = vertical, Z = rotation axis
-
-    coordinate_transform = np.array([
-        [0,  1, 0],
-        [-1, 0, 0],
-        [0,  0, 1]
-    ])
-
-    pivot = coordinate_transform @ pivot
-    payload = coordinate_transform @ payload
+    pivot = COORDINATE_TRANSFORM @ pivot
+    payload = COORDINATE_TRANSFORM @ payload
     # Position of payload relative to pivot
     relative_position = payload - pivot
     if np.linalg.norm(relative_position) < 1e-9:
@@ -210,17 +348,21 @@ def analyse_pose(
     )
 
     model.add_material(
-        "aluminium", E_ALUMINIUM, G_ALUMINIUM,
-        NU_ALUMINIUM, RHO_ALUMINIUM, YIELD_ALUMINIUM
+        "selected_material",
+        material["E"],
+        material["G"],
+        material["nu"],
+        material["density"],
+        material["yield"]
     )
 
     model.add_section("c_channel", area, iy, iz, j)
-    model.add_member("arm", "shoulder", "tip", "aluminium", "c_channel")
+    model.add_member("arm", "shoulder", "tip", "selected_material", "c_channel")
     model.def_support("shoulder", True, True, True, True, True, True)
 
     model.add_node_load("tip", "FY", -load_mass * GRAVITY)
 
-    weight = RHO_ALUMINIUM * area * GRAVITY
+    weight = material["density"] * area * GRAVITY
     model.add_member_dist_load("arm", "FY", -weight, -weight)
 
     model.analyze()
@@ -237,7 +379,7 @@ def analyse_pose(
     )
 
     stress = moment * (depth / 2) / max(iz, 1e-12)
-    safety_factor = YIELD_ALUMINIUM / stress if stress > 1 else math.inf
+    safety_factor = material["yield"] / stress if stress > 1 else math.inf
 
     return {
         "angle_deg": math.degrees(angle),
@@ -259,6 +401,7 @@ def run_simulation(arm, inputs):
     )
 
     pivot = inputs.pivot_position
+    material = inputs.material
 
     # Default to the end of the arm if no payload position was supplied
     payload = inputs.payload_position
@@ -283,7 +426,8 @@ def run_simulation(arm, inputs):
             payload,
             area, iy, iz, j,
             inputs.load_mass,
-            arm["section_depth"]
+            arm["section_depth"],
+            material
         )
         for angle in angles
     ]
@@ -355,3 +499,22 @@ structural predictions.
 """
 
     Path(path).write_text(report, encoding="utf-8")
+
+if __name__ == "__main__":
+    arm = load_arm("robot_arm.stl")
+
+    for material_name in MATERIALS:
+        inputs = Inputs(
+            stl_path="robot_arm.stl",
+            load_mass=1.0,
+            material=material_name
+        )
+
+        results = run_simulation(arm, inputs)
+
+        max_stress = max(r["max_stress"] for r in results)
+        min_sf = min(r["safety_factor"] for r in results)
+
+        print(f"\nMaterial: {material_name}")
+        print(f"Maximum stress: {max_stress / 1e6:.2f} MPa")
+        print(f"Minimum safety factor: {min_sf:.2f}")
