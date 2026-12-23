@@ -1,0 +1,11 @@
+# Tested together on Python 3.12, macOS.
+PySide6-Essentials==6.12.1   # window
+pyvista==0.49.3              # 3D view
+pyvistaqt==0.14.2
+vtk==9.7.3
+matplotlib==3.11.2           # torque chart
+trimesh==5.2.6               # reads the STL
+PyNiteFEA==3.3.0             # beam model
+numpy==2.5.5
+scipy==1.18.1
+pytest==9.2.0                # tests only

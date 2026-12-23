@@ -1,4 +1,3 @@
-
 from pathlib import Path
 import math
 import numpy as np
@@ -17,7 +16,7 @@ except ImportError:
 # Coordinate transformation from STL/viewport coordinates to simulation
 # coordinates used by the single-beam PyNite model.
 # STL / viewport: X = width, Y = length, Z = depth
-# Simulation:     X = arm length, Y = vertical (gravity), Z = rotation axis
+# Simulation: X = arm length, Y = vertical (gravity), Z = rotation axis
 COORDINATE_TRANSFORM = np.array([
     [0, 1, 0],
     [-1, 0, 0],
@@ -122,10 +121,6 @@ class Inputs:
 
         self.material_name = material
         self.material = MATERIALS[material].copy()
-
-
-
-
 # Keep these names available for compatibility with app.py
 GRAVITY = Inputs.GRAVITY
 LOAD_MASS = Inputs.LOAD_MASS
@@ -165,7 +160,6 @@ def load_arm(stl, units="auto"):
     extents = raw_extents * scale
 
     bounds = mesh.bounds.copy() * scale
-
     # Centre X and Z; place the bottom of the arm at Y = 0.
     vertices[:, 0] -= (bounds[0, 0] + bounds[1, 0]) / 2
     vertices[:, 1] -= bounds[0, 1]
@@ -207,7 +201,6 @@ def _ray_triangle_intersections(orig, direction, vertices, faces):
     edge2 = v2 - v0
     h = np.cross(direction, edge2)
     a = np.sum(edge1 * h, axis=1)
-
     # Avoid parallel rays and division by zero
     valid = np.abs(a) > 1e-12
     distances = np.full(len(faces), np.inf, dtype=float)
@@ -241,7 +234,7 @@ def ray_intersect_arm(arm, origin, direction):
     """Return the nearest world-space intersection of a ray with the arm mesh.
 
     The ray is defined in the same STL/viewport coordinate system used by
-    ``arm["vertices"]``.  If the ray does not intersect the mesh, ``None`` is
+    ``arm["vertices"]``. If the ray does not intersect the mesh, ``None`` is
     returned.
     """
     if arm is None or "vertices" not in arm or "faces" not in arm:
@@ -274,7 +267,7 @@ def c_channel_properties(web_h, flange_w, t):
     sections = [
         (t, web_h, t / 2, 0),
         (flange_w, t, flange_w / 2, web_h / 2 - t / 2),
-        (flange_w, t, flange_w / 2, -(web_h / 2 - t / 2))
+        (flange_w, t, flange_w / 2,  -(web_h / 2 - t / 2))
     ]
 
     area = sum(w * h for w, h, _, _ in sections)
@@ -291,7 +284,6 @@ def c_channel_properties(web_h, flange_w, t):
     )
 
     j = (web_h + 2 * flange_w) * t**3 / 3
-
     return area, iy, iz, j
 
 
@@ -326,15 +318,14 @@ def analyse_pose(
     # Rotate the arm around the Z-axis
     rotation_matrix = np.array([
         [math.cos(angle_rad), -math.sin(angle_rad), 0],
-        [math.sin(angle_rad),  math.cos(angle_rad), 0],
-        [0,                   0,                  1]
+        [math.sin(angle_rad), math.cos(angle_rad), 0],
+        [0, 0, 1]
     ])
 
     rotated_position = rotation_matrix @ relative_position
 
     # Final payload position
     tip_position = pivot + rotated_position
-
     model.add_node(
         "shoulder",
         pivot[0], pivot[1], pivot[2]
@@ -360,10 +351,10 @@ def analyse_pose(
     model.add_member("arm", "shoulder", "tip", "selected_material", "c_channel")
     model.def_support("shoulder", True, True, True, True, True, True)
 
-    model.add_node_load("tip", "FY", -load_mass * GRAVITY)
+    model.add_node_load("tip", "FY",  -load_mass * GRAVITY)
 
     weight = material["density"] * area * GRAVITY
-    model.add_member_dist_load("arm", "FY", -weight, -weight)
+    model.add_member_dist_load("arm", "FY",  -weight,  -weight)
 
     model.analyze()
 
@@ -418,7 +409,6 @@ def run_simulation(arm, inputs):
         END_ANGLE_DEG,
         45
     )
-
     return [
         analyse_pose(
             angle,
@@ -459,7 +449,6 @@ def write_report(path, arm, inputs, results):
 - Maximum estimated stress: {max_stress / 1e6:.2f} MPa
 - Minimum estimated safety factor: {min_sf:.2f}
 - Maximum tip deflection: {max_deflection * 1000:.3f} mm
-
 ## 3. Motor Assessment
 
 - Motor capacity: {MOTOR_CAPACITY_NM * GEAR_RATIO:.2f} Nm

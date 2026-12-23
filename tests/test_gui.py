@@ -1,0 +1,515 @@
+"""The real window, driven by real mouse and key events. Needs a screen."""
+
+import math
+from collections.abc import Iterator
+from pathlib import Path
+
+import numpy as np
+import pytest
+import trimesh
+from numpy.typing import ArrayLike
+from PySide6.QtCore import QPoint, QPointF, QSignalBlocker, Qt
+from PySide6.QtGui import QWheelEvent
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QWidget
+
+from app import create_app
+from conftest import ARM_STL, channel
+from gui.main_window import MainWindow
+from gui.view_cube import CORNERS, EDGES, FACE_DIRECTIONS, FACES
+from gui.viewport import VIEWS
+from simulation.engine import GRAVITY, payload_force
+from simulation.geometry import DOWN, SWING_PLANES, arm_to_room
+
+pytestmark = pytest.mark.window
+
+LEFT, RIGHT, MIDDLE = Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton
+
+
+@pytest.fixture(scope="module")
+def opened() -> Iterator[MainWindow]:
+    create_app()
+    window = MainWindow()
+    window.show()
+    QTest.qWaitForWindowExposed(window)
+    yield window
+    window.close()
+
+
+@pytest.fixture
+def window(opened: MainWindow, monkeypatch: pytest.MonkeyPatch) -> MainWindow:
+    """The window with the arm loaded, 250 g, level, and no results yet."""
+    opened.messages = []
+    for kind in ("warning", "information", "critical"):
+        monkeypatch.setattr(QMessageBox, kind, lambda _, title, text: opened.messages.append((title, text)))
+    opened.run = None
+    opened.results_pages.setCurrentIndex(0)
+    opened.tabs.setCurrentIndex(0)
+    opened.motor_choice.setCurrentText("11 W")
+    opened.cartridge_choice.setCurrentIndex(1)
+    opened.plane_choice.setCurrentIndex(0)
+    opened.material_choice.setCurrentIndex(0)
+    for box in opened.pivot_boxes:
+        box.setValue(0)
+    opened.projection_checkbox.setChecked(False)
+    opened.viewport._motion.setDuration(10)   # the real 224 ms is only used where a test sets it
+    opened.import_arm(ARM_STL)
+    opened.load_box.setValue(250)
+    opened.set_angle(0)
+    settle()
+    return opened
+
+
+def settle(ms: int = 30) -> None:
+    QTest.qWait(ms)
+
+
+def spot(window: MainWindow, place: ArrayLike) -> QPoint:
+    """Where a place in the room is on the 3D view, as Qt counts pixels."""
+    view, ratio = window.viewport, window.devicePixelRatioF()
+    x, y = view.pixel(place)
+    return QPoint(round(x / ratio), round(view.plotter.height() - y / ratio))
+
+
+def drag(window: MainWindow, button: Qt.MouseButton, start: QPoint, end: QPoint, steps: int = 6) -> None:
+    view = window.viewport.plotter
+    QTest.mousePress(view, button, pos=start)
+    for i in range(1, steps + 1):
+        QTest.mouseMove(view, start + (end - start) * i / steps)
+    QTest.mouseRelease(view, button, pos=end)
+    settle()
+
+
+def spin_wheel(over: QWidget, place: QPoint, notch: int) -> None:
+    """One click of the mouse wheel, 120 up or -120 down, with the pointer at this place."""
+    event = QWheelEvent(QPointF(place), over.mapToGlobal(QPointF(place)), QPoint(), QPoint(0, notch),
+                        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+    QApplication.sendEvent(over, event)
+
+
+def camera_direction(window: MainWindow) -> np.ndarray:
+    return -np.array(window.viewport.plotter.camera.GetDirectionOfProjection())
+
+
+def wait_for_camera(window: MainWindow) -> None:
+    while window.viewport._goal is not None:
+        settle(10)
+
+
+# -------------------- Import --------------------
+
+def test_the_arm_on_screen_is_a_copy_of_the_stl(window: MainWindow) -> None:
+    stl = trimesh.load_mesh(ARM_STL)
+    shown = window.viewport.mesh
+    assert shown.n_cells == len(stl.faces) == 25136
+    lengths = [shown.bounds[2 * i + 1] - shown.bounds[2 * i] for i in range(3)]
+    assert lengths == pytest.approx(stl.extents, rel=1e-6)
+    drawn = window.viewport.arm_actor.mapper.dataset.triangulate()
+    assert drawn.n_cells == len(stl.faces) and drawn.area == pytest.approx(stl.area, rel=1e-5)
+    assert "444.5 × 25.4 × 14.0 mm, read as metres" in window.arm_info.text()
+    assert "Metal 1.57 mm thick, measured from the model" in window.arm_info.text()
+    assert window.payload_boxes[1].value() == pytest.approx(444.5)
+
+
+def test_a_bad_file_is_refused_and_the_old_arm_stays(window: MainWindow, tmp_path: Path) -> None:
+    before = window.arm
+    (tmp_path / "broken.stl").write_text("not a model")
+    window.import_arm(tmp_path / "broken.stl")
+    assert window.messages and window.messages[0][0] == "STL Import Error"
+    assert window.arm is before and window.viewport.arm is before
+
+
+# -------------------- Force arrow --------------------
+
+@pytest.mark.parametrize("plane", SWING_PLANES)
+def test_the_arrow_is_the_force_in_the_sums_and_points_straight_down(window: MainWindow, plane: str) -> None:
+    window.plane_choice.setCurrentIndex(window.plane_choice.findData(plane))
+    for angle in (0, 24, 90):
+        window.set_angle(angle)
+        view, inputs = window.viewport, window.read_inputs()
+        force = arm_to_room(plane, angle) @ payload_force(inputs, angle)
+        assert force == pytest.approx(DOWN * 0.25 * GRAVITY)
+        assert view.force.start == pytest.approx(view.payload_place)
+        arrow = view.force.arrow.user_matrix
+        assert arrow[:3, 3] == pytest.approx(view.payload_place)
+        tip = arrow @ [1, 0, 0, 1]
+        assert (tip[:3] - view.payload_place) / np.linalg.norm(tip[:3] - view.payload_place) == pytest.approx(DOWN)
+        assert view.force.label.actor.GetInput() == "2.45 N"
+
+
+def test_the_arrow_grows_with_the_load_and_goes_at_zero(window: MainWindow) -> None:
+    force, sizes = window.viewport.force, []
+    for grams in (10, 100, 250, 1000, 5000, 90000):
+        window.load_box.setValue(grams)
+        sizes.append(np.linalg.norm(force.end - force.start))
+    assert sizes == sorted(sizes) and len(set(sizes)) == len(sizes)
+    assert sizes[-1] <= 0.4 * window.arm["arm_length"]
+    window.load_box.setValue(0)
+    assert not force.arrow.GetVisibility() and not force.label.actor.GetVisibility()
+
+
+# -------------------- Payload --------------------
+
+def test_typing_moves_the_sphere_even_to_zero(window: MainWindow) -> None:
+    for values in ((5, 200, -3), (0, 0, 0)):
+        for box, value in zip(window.payload_boxes, values):
+            box.setValue(value)
+        x, y, z = np.array(values) / 1000
+        assert window.viewport.payload_place == pytest.approx([y, -x, z])
+        assert window.viewport.payload.user_matrix[:3, 3] == pytest.approx([y, -x, z])
+        assert window.viewport.force.start == pytest.approx([y, -x, z])
+
+
+@pytest.mark.parametrize("angle", [0, 40])
+def test_dragging_the_sphere_moves_the_boxes_and_runs_again(window: MainWindow, angle: int) -> None:
+    window.set_angle(angle)
+    window.on_run()
+    first = window.run
+    window.viewport.plotter._render()
+    target = window.viewport._to_room([0, 0.2, 0])
+    drag(window, LEFT, spot(window, window.viewport.payload_place), spot(window, target))
+    x, y, z = (box.value() for box in window.payload_boxes)
+    assert y == pytest.approx(200, abs=8), "the payload follows the pointer along the arm"
+    assert abs(x) < 13 and abs(z) < 8, "it stays on the arm's surface"
+    assert spot(window, window.viewport.payload_place).x() == pytest.approx(spot(window, target).x(), abs=3)
+    assert window.run is not first and window.results_are_current()
+    assert window.run.inputs.payload_position * 1000 == pytest.approx([x, y, z])
+
+
+# -------------------- Mouse and camera --------------------
+
+def test_orbit_pan_and_zoom_work_at_the_first_try(opened: MainWindow, window: MainWindow) -> None:
+    view = window.viewport
+    camera, middle = view.plotter.camera, QPoint(400, 200)
+    before = camera_direction(window)
+    drag(window, RIGHT, middle, middle + QPoint(80, 30))
+    assert np.linalg.norm(camera_direction(window) - before) > 0.05
+
+    focus, before = np.array(camera.GetFocalPoint()), camera_direction(window)
+    drag(window, MIDDLE, middle, middle + QPoint(60, 40))
+    assert np.linalg.norm(np.array(camera.GetFocalPoint()) - focus) > 0.01
+    assert camera_direction(window) == pytest.approx(before)
+
+    distance = camera.GetDistance()
+    for notch, closer in ((120, True), (-120, False), (-120, False)):
+        spin_wheel(view.plotter, middle, notch)
+        assert (camera.GetDistance() < distance) is closer
+        distance = camera.GetDistance()
+
+
+def test_the_view_stays_level_so_down_is_always_down_on_screen(window: MainWindow) -> None:
+    view, camera = window.viewport, window.viewport.plotter.camera
+
+    def check(case: object) -> None:
+        wait_for_camera(window)
+        right, up = view._camera_axes()[:, 0], view._camera_axes()[:, 1]
+        assert abs(right[1]) < 1e-9 and up[1] > -1e-9, case
+
+    start = QPoint(400, 250)
+    for move in ((160, 60), (-240, 120), (90, 400), (200, -30), (-60, -700), (310, 40), (0, 260)):
+        drag(window, RIGHT, start, start + QPoint(*move))
+        check(move)
+    for seen_from in VIEWS:
+        for name in ("left", "right", "up", "down"):
+            view.look_from(VIEWS[seen_from])
+            wait_for_camera(window)
+            for _ in range(3):
+                QTest.mouseClick(view.cube, LEFT, pos=view.cube._arrow_spot(name).toPoint())
+                check((seen_from, name))
+
+    view.look_from((0.6, 0.4, 0.7))
+    drag(window, RIGHT, start, start + QPoint(120, -40))
+    window.projection_checkbox.setChecked(True)
+    top, tip = spot(window, view.force.start), spot(window, view.force.end)
+    assert abs(tip.x() - top.x()) <= 1 and tip.y() > top.y() + 20
+    assert camera.GetParallelProjection()
+
+
+def test_left_drag_off_the_sphere_changes_nothing(window: MainWindow) -> None:
+    before, place = camera_direction(window), window.viewport.payload_place.copy()
+    drag(window, LEFT, QPoint(300, 120), QPoint(380, 200))
+    assert camera_direction(window) == pytest.approx(before)
+    assert window.viewport.payload_place == pytest.approx(place)
+
+
+@pytest.mark.parametrize("plane", SWING_PLANES)
+def test_nothing_hides_behind_the_view_cube(window: MainWindow, plane: str) -> None:
+    window.plane_choice.setCurrentIndex(window.plane_choice.findData(plane))
+    view = window.viewport
+    for direction in (None, *VIEWS.values()):
+        view.open_view() if direction is None else view.look_from(direction)
+        wait_for_camera(window)
+        view.fit()
+        for angle in (0, 30, 60, 90):
+            window.set_angle(angle)
+            places = [view._to_room(p) for p in (*view._box_points(), [0, 0, 0])] + [view.force.end]
+            assert not any(view.cube.geometry().contains(spot(window, p)) for p in places), (plane, direction, angle)
+
+
+def test_every_view_button_goes_to_its_own_view(window: MainWindow) -> None:
+    window.viewport._motion.setDuration(224)
+    for name, direction in VIEWS.items():
+        QTest.mouseClick(window.view_buttons[name], LEFT)
+        wait_for_camera(window)
+        assert camera_direction(window) == pytest.approx(direction / np.linalg.norm(direction), abs=1e-6), name
+
+
+@pytest.mark.parametrize("seen_from", [None, "Front", "Back", "Top", "Isometric"])
+def test_every_visible_part_of_the_cube_goes_to_its_own_view(window: MainWindow, seen_from: str | None) -> None:
+    view, cube = window.viewport, window.viewport.cube
+
+    def go_back() -> None:
+        view.open_view() if seen_from is None else view.look_from(VIEWS[seen_from])
+        wait_for_camera(window)
+
+    go_back()
+    faces, edges, corners = cube._seen()
+    parts = [(FACE_DIRECTIONS[f], FACES[f]) for f in faces]
+    parts += [(CORNERS[a] + CORNERS[b], (a, b)) for a, b in (EDGES[i] for i in edges)]
+    parts += [(CORNERS[i], (i,)) for i in corners]
+    for direction, which in parts:
+        go_back()
+        spots = cube.spots()
+        middle = QPointF(sum(spots[i].x() for i in which), sum(spots[i].y() for i in which)) / len(which)
+        QTest.mouseClick(cube, LEFT, pos=middle.toPoint())
+        wait_for_camera(window)
+        assert camera_direction(window) == pytest.approx(direction / np.linalg.norm(direction), abs=1e-6)
+
+
+def test_cube_arrows_turn_the_camera_the_way_they_point(window: MainWindow) -> None:
+    cube = window.viewport.cube
+    for name, part, sign in (("left", 0, -1), ("right", 0, 1), ("up", 1, 1), ("down", 1, -1)):
+        window.viewport.look_from(VIEWS["Front"])
+        wait_for_camera(window)
+        QTest.mouseClick(cube, LEFT, pos=cube._arrow_spot(name).toPoint())
+        wait_for_camera(window)
+        assert camera_direction(window)[part] == pytest.approx(sign * math.sin(math.radians(15)), abs=1e-6)
+
+
+def test_the_whole_swing_stays_in_the_picture(window: MainWindow) -> None:
+    for plane in range(3):
+        window.plane_choice.setCurrentIndex(plane)
+        for angle in range(0, 91, 10):
+            window.set_angle(angle)
+            for corner in window.viewport._box_points():
+                place = spot(window, window.viewport._to_room(corner))
+                assert window.viewport.plotter.rect().contains(place), (plane, angle)
+
+
+def test_view_options(window: MainWindow) -> None:
+    camera = window.viewport.plotter.camera
+    window.edges_checkbox.setChecked(True)
+    assert window.viewport.arm_actor.prop.show_edges
+    window.import_arm(ARM_STL)
+    assert window.viewport.arm_actor.prop.show_edges, "a new arm keeps the setting"
+    window.edges_checkbox.setChecked(False)
+    assert not window.viewport.arm_actor.prop.show_edges
+    window.cube_checkbox.setChecked(False)
+    assert not window.viewport.cube.isVisible()
+    window.cube_checkbox.setChecked(True)
+    assert window.viewport.cube.isVisible()
+
+    def size() -> float:
+        return math.dist(spot(window, [0, 0, 0]).toTuple(), spot(window, [0.4, 0, 0]).toTuple())
+
+    before = size()
+    window.projection_checkbox.setChecked(True)
+    assert camera.GetParallelProjection() and size() == pytest.approx(before, rel=0.08)
+    window.projection_checkbox.setChecked(False)
+    assert not camera.GetParallelProjection() and size() == pytest.approx(before, rel=0.01)
+
+
+# -------------------- Arm angle --------------------
+
+def test_the_slider_swings_the_arm_and_points_at_the_results(window: MainWindow) -> None:
+    window.on_run()
+    for bar in (window.model_angle, window.results_angle):
+        for angle in (0, 30, 34, 90):
+            bar.slider.setValue(angle)
+            assert window.model_angle.slider.value() == window.results_angle.slider.value() == window.angle == angle
+            swing = math.radians(angle)
+            tip = [0.4445 * math.cos(swing), 0.4445 * math.sin(swing), 0]
+            assert window.viewport.payload_place == pytest.approx(tip, abs=1e-6)
+            step = window.run.assessment.step_at(angle)
+            assert window.chart._dot.get_xydata()[0] == pytest.approx([angle, step.torque])
+            lit = window.table.item(window.table.lit, 5).text()
+            assert lit == step.result, "the lit row says the same as the angle shown"
+
+
+def test_the_slider_moves_in_two_degree_steps(window: MainWindow) -> None:
+    seen = set()
+    for value in range(0, 91):
+        window.model_angle.slider.setValue(value)
+        seen.add(window.angle)
+    assert seen == set(range(0, 91, 2))
+
+
+# -------------------- Motor --------------------
+
+def table_text(window: MainWindow) -> list[tuple[str, ...]]:
+    table = window.table
+    return [tuple(table.item(r, c).text() for c in range(table.columnCount())) for r in range(table.rowCount())]
+
+
+def test_a_new_motor_updates_the_results_at_once(window: MainWindow) -> None:
+    window.on_run()
+    seen = []
+    for motor, cartridge, limit in (("11 W", 0, 2.1), ("11 W", 1, 1.05), ("11 W", 2, 0.35), ("5.5 W", 0, 0.5)):
+        window.motor_choice.setCurrentText(motor)
+        window.cartridge_choice.setCurrentIndex(cartridge)
+        assert window.run.assessment.motor_limit == pytest.approx(limit)
+        assert f"gives {limit:.2f}" in window.motor_box._detail.text()
+        assert table_text(window) == [row.text() for row in window.run.assessment.rows]
+        assert not window.out_of_date.isVisibleTo(window)
+        assert window.run.assessment.motor.headline in window.statusBar().currentMessage()
+        seen.append((table_text(window)[0][2], table_text(window)[-1][3]))
+    assert seen == [("60%", "100"), ("119%", "200"), ("358%", "600"), ("251%", "200")]
+    assert not window.cartridge_choice.isEnabled(), "the 5.5 W motor has one fixed cartridge"
+    window.motor_choice.setCurrentText("11 W")
+    assert window.cartridge_choice.isEnabled() and window.motor().top_speed == 200
+
+
+def test_a_motor_change_that_fails_keeps_the_old_results_whole(
+    window: MainWindow, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Otherwise a saved report could name the new motor above the old motor's results."""
+    window.on_run()
+    before = window.run
+    monkeypatch.setattr("gui.main_window.assess", lambda *_: 1 / 0)
+    with QSignalBlocker(window.cartridge_choice):
+        window.cartridge_choice.setCurrentIndex(0)
+    with pytest.raises(ZeroDivisionError):
+        window.on_motor_changed()
+    assert window.run is before and window.run.inputs.motor.top_speed == 200
+
+
+def test_chart_labels_never_cover_each_other_or_the_curve(window: MainWindow) -> None:
+    window.tabs.setCurrentIndex(1)
+    chart = window.chart
+    for grams in (50, 100, 250, 500, 1000, 3000, 30000):
+        window.load_box.setValue(grams)
+        window.on_run()
+        for motor in range(2):
+            window.motor_choice.setCurrentIndex(motor)
+            for cartridge in range(window.cartridge_choice.count()):
+                window.cartridge_choice.setCurrentIndex(cartridge)
+                chart.draw()
+                texts = [t for t in chart._axes.texts if t is not chart._value]
+                boxes = [t.get_window_extent() for t in texts]
+                case = (grams, window.motor().label)
+                for i, box in enumerate(boxes):
+                    for other in boxes[:i]:
+                        assert not box.overlaps(other), (case, [t.get_text() for t in texts])
+                steps = [(s.angle, s.torque) for s in window.run.assessment.steps]
+                curve = chart._axes.transData.transform(steps)
+                for text, box in zip(texts, boxes):
+                    inside = (curve > box.min + 2).all(axis=1) & (curve < box.max - 2).all(axis=1)
+                    assert not inside.any(), (case, text.get_text())
+
+
+def test_a_stall_and_a_metal_failure_both_show(window: MainWindow) -> None:
+    window.load_box.setValue(30000)
+    window.material_choice.setCurrentText("ABS Plastic")
+    window.on_run()
+    assert window.motor_box._headline.text().startswith("Stalls")
+    assert window.metal_box._headline.text().startswith("Fails")
+    assert table_text(window)[0][5] == "Stall + Fail"
+
+
+# -------------------- Out of date --------------------
+
+def test_changed_inputs_mark_the_results_out_of_date(window: MainWindow) -> None:
+    window.on_run()
+    changes = [
+        (window.load_box.setValue, 300, 250),
+        (window.payload_boxes[1].setValue, 400, 444.5),
+        (window.pivot_boxes[1].setValue, 20, 0),
+        (window.material_choice.setCurrentIndex, 3, 0),
+        (window.plane_choice.setCurrentIndex, 1, 0),
+    ]
+    for change, new, old in changes:
+        change(new)
+        assert window.out_of_date.isVisibleTo(window.results_pages) and not window.results_are_current()
+        assert window.statusBar().currentMessage() == "Inputs changed. Press Run to update."
+        change(old)
+        assert not window.out_of_date.isVisibleTo(window.results_pages) and window.results_are_current()
+
+
+def test_scrolling_past_a_setting_never_changes_it(window: MainWindow, monkeypatch: pytest.MonkeyPatch) -> None:
+    menus = [window.motor_choice, window.cartridge_choice, window.plane_choice, window.material_choice]
+    numbers = [*window.pivot_boxes, *window.payload_boxes, window.load_box]
+
+    before = (window.motor(), window._settings())
+    for control in (*menus, *numbers):
+        spin_wheel(control, control.rect().center(), -120)
+        assert (window.motor(), window._settings()) == before, control.accessibleName()
+        assert control.focusPolicy() == Qt.FocusPolicy.StrongFocus, "the wheel mustn't click into it either"
+
+    monkeypatch.setattr(type(window.load_box), "hasFocus", lambda _: True)
+    spin_wheel(window.load_box, window.load_box.rect().center(), -120)
+    assert window.load_box.value() == 200, "a box you have clicked into still follows the wheel"
+
+
+def test_a_new_arm_marks_the_results_out_of_date(window: MainWindow, tmp_path: Path) -> None:
+    window.on_run()
+    channel(25.4, 14, 1.6, 300).export(tmp_path / "short.stl")
+    window.import_arm(tmp_path / "short.stl")
+    assert window.payload_boxes[1].value() == pytest.approx(300)
+    assert "read as millimetres" in window.arm_info.text()
+    assert window.out_of_date.isVisibleTo(window.results_pages)
+    window.motor_choice.setCurrentText("5.5 W")
+    assert window.out_of_date.isVisibleTo(window.results_pages), "a new motor alone doesn't make old results current"
+    window.on_run()
+    assert not window.out_of_date.isVisibleTo(window.results_pages)
+
+
+# -------------------- Run and report --------------------
+
+def test_run_needs_an_arm(window: MainWindow) -> None:
+    window.arm = None
+    window.on_run()
+    assert window.messages == [("No arm imported", "Please import an STL file before running the simulation.")]
+
+
+def test_the_report_matches_the_window(window: MainWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "report.md"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(path), ""))
+    window.on_save_report()
+    assert not path.exists() and "Press Run first" in window.messages[-1][1]
+    window.on_run()
+    window.load_box.setValue(260)
+    window.on_save_report()
+    assert not path.exists() and "Press Run" in window.messages[-1][1]
+    window.load_box.setValue(250)
+    QTest.mouseClick(window.report_button, LEFT)
+    lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("|")]
+    assert [tuple(c.strip() for c in line.strip("|").split("|"))[:6] for line in lines[2:]] == table_text(window)
+
+
+# -------------------- Keyboard --------------------
+
+def test_everything_can_be_reached_and_used_from_the_keyboard(window: MainWindow) -> None:
+    window.activateWindow()
+    window.motor_choice.setFocus()
+    reached, control = set(), window.focusWidget()
+    while control not in reached:
+        reached.add(control)
+        QTest.keyClick(control, Qt.Key.Key_Tab)
+        control = window.focusWidget()
+    needed = [
+        window.motor_choice, window.cartridge_choice, window.browse_button, window.plane_choice, *window.pivot_boxes,
+        *window.payload_boxes, window.material_choice, window.load_box, window.run_button, window.report_button,
+        window.viewport.plotter, *window.view_buttons.values(), window.edges_checkbox, window.cube_checkbox,
+        window.projection_checkbox, window.model_angle.slider,
+    ]
+    assert [c for c in needed if c not in reached] == []
+
+    QTest.keyClick(window.run_button, Qt.Key.Key_Space)
+    assert window.run is not None
+    QTest.keyClick(window.model_angle.slider, Qt.Key.Key_Right)
+    assert window.angle == 2
+    window.viewport.look_from(VIEWS["Front"])
+    wait_for_camera(window)
+    QTest.keyClick(window.viewport.plotter, Qt.Key.Key_Up)
+    wait_for_camera(window)
+    assert camera_direction(window)[1] == pytest.approx(math.sin(math.radians(15)), abs=1e-6)

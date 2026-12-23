@@ -1,0 +1,525 @@
+"""The 3D view: the arm, its pivot line, the payload and the force arrow.
+
+Everything is drawn in room axes (see simulation/geometry.py), so up on the
+screen is up in the room. The model itself is never rebuilt when the arm
+swings. Only the matrix that places it changes.
+"""
+
+import math
+import os
+from typing import Any
+
+os.environ["QT_API"] = "pyside6"   # pyvistaqt has to use the same Qt as the window
+
+import numpy as np
+import pyvista as pv
+from numpy.typing import ArrayLike
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, Qt, QVariantAnimation, Signal
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QFrame, QLabel, QVBoxLayout, QWidget
+from pyvistaqt import QtInteractor
+from scipy.spatial.transform import Rotation, Slerp
+from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
+from vtkmodules.vtkRenderingCore import VTKIS_PAN, VTKIS_ROTATE
+
+from gui.theme import AXIS_COLOURS
+from gui.view_cube import FACE_DIRECTIONS, ViewCube
+from simulation.engine import Inputs, payload_force
+from simulation.geometry import PIVOT_AXIS, SWING_PLANES, Arm, arm_pose, ray_intersect_arm
+from visualisation.force_display import LONGEST, ForceDisplay, Label, draw_on_top
+
+BACKGROUND = "#252525"
+ARM_COLOUR = "#B8C0CC"
+PAYLOAD_COLOUR = "#FF8C32"
+
+VIEWS = {name.title(): direction for name, direction in FACE_DIRECTIONS.items()}
+VIEWS["Isometric"] = np.array([1.0, 1.0, 1.0])
+OPENING_VIEW = np.array([0.43, 0.34, 0.84])   # mostly from the front
+
+START_HINT = "Choose an STL file to see the arm here."
+HINT = "Drag the orange sphere, or edit Payload X / Y / Z. Right-drag orbits, middle-drag pans, wheel zooms."
+ROLL_HINT = "The arm stays level and rolls around its own length.\n" + HINT
+
+TURN_KEYS = {
+    Qt.Key.Key_Left: ("yaw", -15.0),
+    Qt.Key.Key_Right: ("yaw", 15.0),
+    Qt.Key.Key_Up: ("pitch", -15.0),
+    Qt.Key.Key_Down: ("pitch", 15.0),
+}
+ORBIT_SPEED = 200.0   # degrees for a drag across the whole view, as in VTK
+ZOOM_KEYS = {Qt.Key.Key_Plus: 1.1, Qt.Key.Key_Equal: 1.1, Qt.Key.Key_Minus: 1 / 1.1}
+
+
+def view_axes(direction: ArrayLike) -> np.ndarray:
+    """Right, up and toward-the-viewer for a camera that looks from here."""
+    out = np.asarray(direction, dtype=float) / np.linalg.norm(direction)
+    up = np.array([0.0, 1.0, 0.0])
+    if abs(out[1]) > 0.96:
+        up = np.array([0.0, 0.0, -out[1]])   # from above or below, X still points right
+    right = np.cross(up, out)
+    right /= np.linalg.norm(right)
+    return np.column_stack([right, np.cross(out, right), out])
+
+
+def turned(axes: np.ndarray, yaw: float = 0.0, pitch: float = 0.0) -> np.ndarray:
+    """Camera axes after turning sideways and down by these degrees.
+
+    Sideways is always around the vertical, so the picture stays level and
+    gravity points down on screen. The camera can't go over the top or under.
+    """
+    height = math.degrees(math.asin(np.clip(axes[1, 2], -1, 1)))
+    pitch = min(max(pitch, height - 90), height + 90)
+    down = Rotation.from_rotvec(axes[:, 0] * math.radians(pitch))
+    return (Rotation.from_rotvec([0, math.radians(yaw), 0]) * down).as_matrix() @ axes
+
+
+def placed(turn: np.ndarray, shift: ArrayLike) -> np.ndarray:
+    """A 4x4 matrix from a 3x3 turn (which may also scale) and a shift."""
+    matrix = np.eye(4)
+    matrix[:3, :3] = turn
+    matrix[:3, 3] = shift
+    return matrix
+
+
+class MouseControls(vtkInteractorStyleTrackballCamera):
+    """Left drag moves the payload, right drag orbits, middle drag pans, the wheel zooms."""
+
+    def __init__(self, view: "Viewport") -> None:
+        super().__init__()
+        self._view = view
+        self._dragging = False
+        for event, action in {
+            "LeftButtonPressEvent": self._left_down,
+            "LeftButtonReleaseEvent": self._left_up,
+            "RightButtonPressEvent": self._right_down,
+            "RightButtonReleaseEvent": self._right_up,
+            "MiddleButtonPressEvent": self._middle_down,
+            "MiddleButtonReleaseEvent": self._middle_up,
+            "MouseMoveEvent": self._move,
+            "MouseWheelForwardEvent": self._wheel_forward,
+            "MouseWheelBackwardEvent": self._wheel_backward,
+        }.items():
+            self.AddObserver(event, action)
+
+    def _grab(self) -> tuple[int, int]:
+        """Stop any camera move and tell VTK which view the pointer is in."""
+        self._view.stop_motion()
+        x, y = self.GetInteractor().GetEventPosition()
+        self.FindPokedRenderer(x, y)
+        return x, y
+
+    def _left_down(self, *_: Any) -> None:
+        self._dragging = self._view.payload_under(*self._grab())
+
+    def _left_up(self, *_: Any) -> None:
+        if self._dragging:
+            self._dragging = False
+            self._view.payload_dropped.emit()
+
+    def _right_down(self, *_: Any) -> None:
+        self._grab()
+        self.StartRotate()
+
+    def _right_up(self, *_: Any) -> None:
+        if self.GetState() == VTKIS_ROTATE:
+            self.EndRotate()
+
+    def _middle_down(self, *_: Any) -> None:
+        self._grab()
+        self.StartPan()
+
+    def _middle_up(self, *_: Any) -> None:
+        if self.GetState() == VTKIS_PAN:
+            self.EndPan()
+
+    def _move(self, *_: Any) -> None:
+        if self._dragging:
+            self._view.drag_payload(*self.GetInteractor().GetEventPosition())
+        elif self.GetState() == VTKIS_ROTATE:
+            pointer = self.GetInteractor()
+            across, up = np.subtract(pointer.GetEventPosition(), pointer.GetLastEventPosition()) / pointer.GetSize()
+            self._view.orbit(-ORBIT_SPEED * across, ORBIT_SPEED * up)
+        elif self.GetState() == VTKIS_PAN:
+            self.Pan()
+
+    def _wheel_forward(self, *_: Any) -> None:
+        self._grab()
+        self.OnMouseWheelForward()
+
+    def _wheel_backward(self, *_: Any) -> None:
+        self._grab()
+        self.OnMouseWheelBackward()
+
+
+class Viewport(QFrame):
+    payload_moved = Signal(object)   # new payload place in arm axes, metres
+    payload_dropped = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("viewport")
+        self.arm = None
+        self.mesh = None
+        self.arm_actor = None
+        self.pose = np.eye(4)
+        self.payload_place = np.zeros(3)   # in room axes
+        self._inputs = None
+        self._edges = False
+
+        self.plotter = QtInteractor(self)
+        self.plotter.set_background(BACKGROUND)
+        self.plotter.setAcceptDrops(False)   # a dropped file would be drawn but never analysed
+        self.plotter.setAccessibleName("3D view of the arm")
+        self.plotter.setAccessibleDescription("Arrow keys turn the view. Plus and minus zoom.")
+        self.plotter.installEventFilter(self)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.addWidget(self.plotter)
+
+        self.cube = ViewCube(self.plotter)
+        self.cube.direction_chosen.connect(self.look_from)
+        self.cube.turn_chosen.connect(self.turn)
+        self.hint = QLabel(START_HINT, self.plotter)
+        self.hint.setObjectName("hint")
+        self.hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+        self._build_markers()
+
+        self._motion = QVariantAnimation(self)
+        self._motion.setDuration(224)
+        self._motion.setStartValue(0.0)
+        self._motion.setEndValue(1.0)
+        self._motion.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self._motion.valueChanged.connect(self._motion_step)
+        self._goal = None
+
+        self._set_camera(view_axes(OPENING_VIEW), np.zeros(3), 1.0)
+        self.plotter.camera.AddObserver("ModifiedEvent", lambda *_: self._sync_cube())
+        self._sync_cube()
+        self._controls = MouseControls(self)
+        self.plotter.iren.style = self._controls
+
+    # -------------------- Drawing --------------------
+
+    def _build_markers(self) -> None:
+        """Everything except the arm. Hidden until an arm is loaded."""
+        plotter, ratio = self.plotter, self.devicePixelRatioF()
+        options = {"pickable": False, "reset_camera": False, "render": False}
+
+        self._dashes = pv.line_segments_from_points(np.zeros((24, 3)))
+        self.pivot_line = plotter.add_mesh(
+            self._dashes, color="white", line_width=1.5 * ratio, lighting=False, **options)
+        self.pivot_label = Label(plotter, "Pivot line", size=13)
+
+        self.axis_arrows, self.axis_labels = {}, {}
+        for i, (name, colour) in enumerate(AXIS_COLOURS.items()):
+            arrow = pv.Arrow(direction=np.eye(3)[i], tip_length=0.24, tip_radius=0.075, shaft_radius=0.022)
+            self.axis_arrows[name] = plotter.add_mesh(
+                arrow, color=colour, smooth_shading=True, ambient=0.5, diffuse=0.6, **options)
+            self.axis_labels[name] = Label(plotter, name, colour, size=14, bold=True)
+
+        self.pivot_dot = plotter.add_mesh(pv.Sphere(radius=1), color="white", lighting=False, **options)
+        self.payload = plotter.add_mesh(
+            pv.Sphere(radius=1, theta_resolution=32, phi_resolution=32), color=PAYLOAD_COLOUR,
+            smooth_shading=True, ambient=0.35, diffuse=0.7, specular=0.08, specular_power=16, **options)
+        self.force = ForceDisplay(plotter, ratio)
+
+        self._markers = [
+            self.pivot_line, self.pivot_label, *self.axis_arrows.values(), *self.axis_labels.values(),
+            self.pivot_dot, self.payload,
+        ]
+        for marker in (*self.axis_arrows.values(), self.pivot_dot, self.payload):
+            draw_on_top(marker)
+        for marker in (*self._markers, self.force.arrow, self.force.label):
+            marker.SetVisibility(False)
+
+    def show_arm(self, arm: Arm) -> None:
+        """Draw a new model: the same triangles and size as the STL file."""
+        mesh = pv.PolyData.from_regular_faces(arm["vertices"], arm["faces"])
+        if self.arm_actor is not None:
+            self.plotter.remove_actor(self.arm_actor, reset_camera=False, render=False)
+        self.arm_actor = self.plotter.add_mesh(
+            mesh, color=ARM_COLOUR, show_edges=self._edges, smooth_shading=True, split_sharp_edges=True,
+            ambient=0.25, diffuse=0.72, specular=0.05, specular_power=16,
+            pickable=False, reset_camera=False, render=False,
+        )
+        self.arm, self.mesh = arm, mesh
+        for marker in self._markers:
+            marker.SetVisibility(True)
+
+    def show_setup(self, inputs: Inputs, angle: float) -> None:
+        """Place the arm and every marker for these inputs and this arm angle."""
+        if self.arm is None:
+            return
+        self._inputs = inputs
+        length = self.arm["arm_length"]
+        self.pose = arm_pose(inputs.swing_plane, angle, inputs.pivot_position)
+        self.arm_actor.user_matrix = self.pose
+        turn = self.pose[:3, :3]
+
+        # The force is the one the sums use, turned with the arm.
+        self.payload_place = self._to_room(inputs.payload_on(self.arm))
+        self.payload.user_matrix = placed(np.eye(3) * self._payload_radius(), self.payload_place)
+        self.force.show(self.payload_place, turn @ payload_force(inputs, angle), length)
+
+        pivot = self._to_room(inputs.pivot_position)
+        self.pivot_dot.user_matrix = placed(np.eye(3) * 0.011 * length, pivot)
+        near, far = self._pivot_line_ends()
+        self._dashes.points = near + np.linspace(0, 1, 24)[:, None] * (far - near)
+        ratio = self.devicePixelRatioF()
+        self.pivot_label.put(near, (0, -14 * ratio))
+        up = SWING_PLANES[inputs.swing_plane][1]   # the side of the arm that faces up when it is level
+        half_height = np.abs(up) @ [self.arm["width"], 0, self.arm["depth"]] / 2
+        beside_arm = turn @ up * (half_height + 0.03 * length)
+        for i, name in enumerate(AXIS_COLOURS):
+            self.axis_arrows[name].user_matrix = placed(turn * 0.15 * length, pivot)
+            tip = pivot + turn[:, i] * 0.18 * length + (beside_arm if name == "Y" else 0)
+            on_pivot_line = name == PIVOT_AXIS[inputs.swing_plane]
+            self.axis_labels[name].put(tip, (0, 13 * ratio if on_pivot_line else 0))
+
+        self.hint.setText(ROLL_HINT if PIVOT_AXIS[inputs.swing_plane] == "Y" else HINT)
+        self._place_overlays()
+        self._sync_cube()
+        self.draw()
+
+    def draw(self) -> None:
+        self.plotter.renderer.ResetCameraClippingRange()
+        self.plotter.render()
+
+    def _to_room(self, place: ArrayLike) -> np.ndarray:
+        return self.pose[:3, :3] @ np.asarray(place) + self.pose[:3, 3]
+
+    def _payload_radius(self) -> float:
+        return max(self.arm["arm_length"] * 0.022, 0.0025)
+
+    def _box_points(self) -> np.ndarray:
+        """Points along the four long edges of the box around the arm, in arm axes."""
+        x, z = self.arm["width"] / 2, self.arm["depth"] / 2
+        along = np.linspace(0, self.arm["arm_length"], 5)
+        return np.array([[i, j, k] for i in (-x, x) for j in along for k in (-z, z)])
+
+    def _pivot_line_ends(self) -> tuple[np.ndarray, np.ndarray]:
+        """The pivot line sticks out past the arm on both sides."""
+        pivot, spare = self._to_room(self._inputs.pivot_position), 0.2 * self.arm["arm_length"]
+        depths = [*(self._to_room(c)[2] for c in self._box_points()), pivot[2]]
+        return (np.array([*pivot[:2], max(depths) + spare]), np.array([*pivot[:2], min(depths) - spare]))
+
+    # -------------------- Dragging the payload --------------------
+
+    def payload_under(self, x: int, y: int) -> bool:
+        """True when this pixel is on the orange sphere."""
+        if self.arm is None:
+            return False
+        side = self.payload_place + self._camera_axes()[:, 0] * self._payload_radius()
+        spot, edge = (self.pixel(p) for p in (self.payload_place, side))
+        reach = max(math.dist(spot, edge), 12 * self.devicePixelRatioF())
+        return math.dist(spot, (x, y)) <= reach
+
+    def pixel(self, place: ArrayLike) -> tuple[float, float]:
+        """The pixel where a place in the room is drawn, counted from the bottom left."""
+        renderer = self.plotter.renderer
+        renderer.SetWorldPoint(*place, 1.0)
+        renderer.WorldToDisplay()
+        return renderer.GetDisplayPoint()[:2]
+
+    def _sight_line(self, x: int, y: int) -> tuple[np.ndarray, np.ndarray]:
+        """Start and direction of the line of sight through a pixel."""
+        renderer, ends = self.plotter.renderer, []
+        for depth in (0.0, 1.0):
+            renderer.SetDisplayPoint(x, y, depth)
+            renderer.DisplayToWorld()
+            *place, scale = renderer.GetWorldPoint()
+            ends.append(np.array(place) / scale)
+        direction = ends[1] - ends[0]
+        return ends[0], direction / np.linalg.norm(direction)
+
+    def drag_payload(self, x: int, y: int) -> None:
+        """Follow the arm's surface. Over a hole or off the arm, slide along its flat side."""
+        start, direction = self._sight_line(x, y)
+        turn, shift = self.pose[:3, :3], self.pose[:3, 3]
+        start, direction = turn.T @ (start - shift), turn.T @ direction
+        place = ray_intersect_arm(self.arm, start, direction)
+        if place is None:
+            # Keep the depth it has, measured along the arm axis that faces the viewer most.
+            facing = int(np.argmax(np.abs(direction)))
+            depth = self._inputs.payload_on(self.arm)[facing] - start[facing]
+            place = start + direction * (depth / direction[facing])
+        self.payload_moved.emit(place)
+
+    # -------------------- Camera --------------------
+
+    def _camera_axes(self) -> np.ndarray:
+        camera = self.plotter.camera
+        out = -np.array(camera.GetDirectionOfProjection())
+        right = np.cross(camera.GetViewUp(), out)
+        right /= np.linalg.norm(right)
+        return np.column_stack([right, np.cross(out, right), out])
+
+    def _set_camera(self, axes: np.ndarray, focus: ArrayLike, distance: float) -> None:
+        camera = self.plotter.camera
+        camera.SetFocalPoint(*focus)
+        camera.SetPosition(*(focus + axes[:, 2] * distance))
+        camera.SetViewUp(*axes[:, 1])
+
+    def _sync_cube(self) -> None:
+        self.cube.show_view(self._camera_axes(), self.pose[:3, :3])
+
+    def open_view(self) -> None:
+        """Go straight to the opening view, with the whole swing in the picture."""
+        self.stop_motion()
+        camera = self.plotter.camera
+        self._set_camera(view_axes(OPENING_VIEW), np.array(camera.GetFocalPoint()), camera.GetDistance())
+        self.fit()
+
+    def fit(self) -> None:
+        """Frame the arm's whole swing, so it never leaves the picture."""
+        if self.arm is None:
+            return
+        self.stop_motion()
+        length, box = self.arm["arm_length"], self._box_points()
+        inputs, points = self._inputs, list(self._pivot_line_ends())
+        for angle in range(0, 91, 5):
+            pose = arm_pose(inputs.swing_plane, angle, inputs.pivot_position)
+            payload = pose[:3, :3] @ inputs.payload_on(self.arm) + pose[:3, 3]
+            points += [*(box @ pose[:3, :3].T + pose[:3, 3]), payload, payload - [0, LONGEST * length, 0]]
+
+        camera, axes = self.plotter.camera, self._camera_axes()
+        across, up, depth = (np.array(points) @ axes).T
+        rise = math.tan(math.radians(camera.GetViewAngle() / 2))
+        width, height = max(self.plotter.width(), 1), max(self.plotter.height(), 1)
+        run = rise * width / height
+
+        def frame(right: float) -> tuple[list[float], float]:
+            """The nearest camera whose four sides of view all clear every point."""
+            sides = [
+                ((along + high * depth).max(), (low * depth - along).max(), high, low)
+                for along, high, low in ((across, right, run * 0.92), (up, rise * 0.88, rise * 0.88))
+            ]
+            distance = max((top + bottom) / (high + low) for top, bottom, high, low in sides)
+            return [(top - bottom + (low - high) * distance) / 2 for top, bottom, high, low in sides], distance
+
+        middle, distance = frame(run * 0.92)
+        if not self.cube.isHidden():
+            # Keep left of the view cube if any point would end up behind it.
+            edge, base = (1 - 2 * (self.cube.width() + 16) / size for size in (width, height))
+            behind = ((across - middle[0]) / (distance - depth) > edge * run) & (
+                (up - middle[1]) / (distance - depth) > base * rise)
+            if behind.any():
+                middle, distance = frame(max(edge, 0.3) * run)
+        centre = (depth.max() + depth.min()) / 2
+        self._set_camera(axes, axes @ [*middle, centre], distance - centre)
+        camera.SetParallelScale((distance - centre) * rise)
+        self.draw()
+
+    def look_from(self, direction: ArrayLike) -> None:
+        """Turn the camera to look from this direction."""
+        self._move_to(view_axes(direction))
+
+    def turn(self, kind: str, degrees: float) -> None:
+        """Turn the camera sideways ("yaw") or up and down ("pitch")."""
+        axes = self._goal if self._goal is not None else self._camera_axes()
+        self._move_to(turned(axes, **{kind: degrees}))
+
+    def orbit(self, yaw: float, pitch: float) -> None:
+        """Turn the camera at once, to follow the mouse."""
+        camera = self.plotter.camera
+        axes = turned(self._camera_axes(), yaw, pitch)
+        self._set_camera(axes, np.array(camera.GetFocalPoint()), camera.GetDistance())
+        self.draw()
+
+    def zoom(self, factor: float) -> None:
+        self.stop_motion()
+        camera = self.plotter.camera
+        if camera.GetParallelProjection():
+            camera.SetParallelScale(camera.GetParallelScale() / factor)
+        else:
+            camera.Dolly(factor)
+        self.draw()
+
+    def _move_to(self, axes: np.ndarray) -> None:
+        if self.arm is None:
+            return
+        self._motion.stop()
+        camera = self.plotter.camera
+        self._goal = axes
+        self._path = Slerp([0, 1], Rotation.from_matrix(np.array([self._camera_axes(), axes])))
+        self._focus, self._distance = np.array(camera.GetFocalPoint()), camera.GetDistance()
+        if _less_motion():
+            self._motion_step(1.0)
+        else:
+            self._motion.start()
+
+    def _motion_step(self, share: float) -> None:
+        if self._goal is None:
+            return
+        self._set_camera(self._path(share).as_matrix(), self._focus, self._distance)
+        self.draw()
+        if share >= 1:
+            self._goal = None
+
+    def stop_motion(self) -> None:
+        self._motion.stop()
+        self._goal = None
+
+    # -------------------- View options --------------------
+
+    def show_edges(self, on: bool) -> None:
+        self._edges = on
+        if self.arm_actor is not None:
+            self.arm_actor.prop.show_edges = on
+            self.draw()
+
+    def set_orthographic(self, on: bool) -> None:
+        """Switch between the two kinds of view without a jump in size."""
+        camera = self.plotter.camera
+        if bool(camera.GetParallelProjection()) == on:
+            return
+        self.stop_motion()
+        rise = math.tan(math.radians(camera.GetViewAngle() / 2))
+        if on:
+            camera.SetParallelScale(camera.GetDistance() * rise)
+        else:
+            focus = np.array(camera.GetFocalPoint())
+            self._set_camera(self._camera_axes(), focus, camera.GetParallelScale() / rise)
+        camera.SetParallelProjection(on)
+        self.draw()
+
+    # -------------------- Qt --------------------
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        kind = event.type()
+        if kind == QEvent.Type.Resize:
+            self._place_overlays()
+        elif kind in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            self.setProperty("active", kind == QEvent.Type.FocusIn)
+            self.style().unpolish(self)
+            self.style().polish(self)
+        elif kind == QEvent.Type.KeyPress and event.key() not in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+            # VTK's own single-key shortcuts would change the picture without a word.
+            if event.key() in TURN_KEYS:
+                self.turn(*TURN_KEYS[event.key()])
+            elif event.key() in ZOOM_KEYS:
+                self.zoom(ZOOM_KEYS[event.key()])
+            else:
+                event.ignore()
+            return True
+        return super().eventFilter(watched, event)
+
+    def _place_overlays(self) -> None:
+        self.cube.move(max(12, self.plotter.width() - self.cube.width() - 12), 12)
+        self.cube.raise_()
+        self.hint.adjustSize()
+        self.hint.move(14, self.plotter.height() - self.hint.height() - 12)
+        self.hint.raise_()
+
+    def shut_down(self) -> None:
+        """Close the 3D view before the window goes."""
+        self.stop_motion()
+        self.plotter.removeEventFilter(self)
+        self.plotter.close()
+
+
+def _less_motion() -> bool:
+    """True when the computer is set to reduce motion."""
+    hints = QGuiApplication.styleHints()
+    return hints.accessibility().motionPreference() == Qt.MotionPreference.ReducedMotion
