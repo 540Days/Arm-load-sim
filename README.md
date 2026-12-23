@@ -95,6 +95,7 @@ A row can show Stall and Fail together.
 | `visualisation/force_display.py` | Force arrow and its label |
 | `reports/report_generator.py` | Saved report |
 | `tests/` | Tests |
+| `build_app.sh`, `build_app.bat`, `Arm Load Simulator.spec` | Building the shareable app (see [PACKAGING.md](PACKAGING.md)) |
 | `original/` | The code as it was, unchanged |
 
 ## Change it
@@ -111,3 +112,16 @@ python -m pytest
 ```
 
 This opens the real window for about a minute. Without a screen, use `python -m pytest -m "not window"`.
+
+## Share it as an app
+
+Friends without Python can use a ready-made app. Build it with one command:
+
+```
+./build_app.sh        # macOS or Linux
+build_app.bat         # Windows
+```
+
+It needs Python 3.12, makes its own build environment in `.venv-build`, and takes a few minutes. The zip to share appears in `dist/`. The first time, friends right-click the app and choose **Open**, because it isn't signed. A Mac build runs only on Macs with the same kind of chip, and the Windows version has to be built on Windows.
+
+More detail, including what to do when a build fails, is in [PACKAGING.md](PACKAGING.md).
