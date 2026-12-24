@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import pyvista as pv
 import trimesh
 from numpy.typing import ArrayLike
 from PySide6.QtCore import QPoint, QPointF, QSignalBlocker, Qt
@@ -19,7 +20,7 @@ from gui.main_window import OFF_THE_ARM, MainWindow
 from gui.view_cube import CORNERS, EDGES, FACE_DIRECTIONS, FACES
 from gui.viewport import VIEWS
 from simulation import geometry
-from simulation.engine import GRAVITY, payload_force
+from simulation.engine import COLUMNS, GRAVITY, payload_force
 from simulation.geometry import DOWN, SWING_PLANES, arm_to_room
 
 pytestmark = pytest.mark.window
@@ -45,7 +46,8 @@ def window(opened: MainWindow, monkeypatch: pytest.MonkeyPatch) -> MainWindow:
         monkeypatch.setattr(QMessageBox, kind, lambda _, title, text: opened.messages.append((title, text)))
     opened.run = None
     opened.results_pages.setCurrentIndex(0)
-    opened.tabs.setCurrentIndex(0)
+    opened.results_tabs.setCurrentIndex(0)
+    opened._failed = False
     opened.motor_choice.setCurrentText("11 W")
     opened.cartridge_choice.setCurrentIndex(1)
     opened.plane_choice.setCurrentIndex(0)
@@ -164,6 +166,8 @@ def test_typing_moves_the_sphere_even_to_zero(window: MainWindow) -> None:
 @pytest.mark.parametrize("angle", [0, 40])
 def test_dragging_the_sphere_moves_the_boxes_and_runs_again(window: MainWindow, angle: int) -> None:
     window.set_angle(angle)
+    # The pivot sits on the metal, so the run after the drop doesn't hang on where the payload lands.
+    set_boxes(window.pivot_boxes, geometry.closest_on_arm(window.arm, [0, 0, 0]))
     window.on_run()
     first = window.run
     window.viewport.plotter._render()
@@ -335,7 +339,7 @@ def test_the_slider_swings_the_arm_and_points_at_the_results(window: MainWindow)
             step = window.run.assessment.step_at(angle)
             assert window.chart._dot.get_xydata()[0] == pytest.approx([angle, step.torque])
             lit = window.table.item(window.table.lit, 6).text()
-            assert lit == step.result, "the lit row says the same as the angle shown"
+            assert lit == step.assessment, "the lit row says the same as the angle shown"
 
 
 def test_the_slider_moves_in_two_degree_steps(window: MainWindow) -> None:
@@ -386,7 +390,7 @@ def test_a_motor_change_that_fails_keeps_the_old_results_whole(
 
 
 def test_chart_labels_never_cover_each_other_or_the_curve(window: MainWindow) -> None:
-    window.tabs.setCurrentIndex(1)
+    window.results_tabs.setCurrentWidget(window.chart_tab)
     chart = window.chart
     for grams in (50, 100, 250, 500, 1000, 3000, 30000):
         window.load_box.setValue(grams)
@@ -415,7 +419,7 @@ def test_a_stall_and_a_metal_failure_both_show(window: MainWindow) -> None:
     window.on_run()
     assert window.motor_box._headline.text().startswith("Stalls")
     assert window.metal_box._headline.text().startswith("Fails")
-    assert table_text(window)[0][6] == "Stall + Fail"
+    assert table_text(window)[0][6] == "STALL + FAIL", "both problems show, not just one"
 
 
 # -------------------- Out of date --------------------
@@ -502,11 +506,12 @@ def test_run_needs_the_pivot_or_the_payload_on_the_arm(window: MainWindow, pivot
 
 def test_columns_explain_themselves(window: MainWindow) -> None:
     window.on_run()
-    tips = {window.table.horizontalHeaderItem(i).text(): window.table.horizontalHeaderItem(i).toolTip()
-            for i in range(window.table.columnCount())}
-    assert "Below 100%" in tips["Stall torque used (%)"] and "slows down" in tips["Stall torque used (%)"]
-    assert "Below 1" in tips["Yield safety factor"] and "≥100" in tips["Yield safety factor"]
-    assert tips["Peak stress (MPa)"]
+    header = [window.table.horizontalHeaderItem(i) for i in range(window.table.columnCount())]
+    tips = {item.text().replace("\n", " "): item.toolTip() for item in header}
+    assert list(tips) == list(COLUMNS)
+    assert "Below 100%" in tips["Motor capacity used (%)"] and "slows down" in tips["Motor capacity used (%)"]
+    assert "Below 1.0" in tips["Structural safety factor"] and "≥100" in tips["Structural safety factor"]
+    assert tips["Maximum stress (MPa)"] and "STALL" in tips["Assessment"] and "FAIL" in tips["Assessment"]
     stress = [float(window.table.item(r, 4).text()) for r in range(window.table.rowCount())]
     assert stress == pytest.approx([row.stress / 1e6 for row in window.run.assessment.rows], abs=0.05)
 
@@ -530,19 +535,26 @@ def test_the_report_matches_the_window(window: MainWindow, tmp_path: Path, monke
 
 def test_everything_can_be_reached_and_used_from_the_keyboard(window: MainWindow) -> None:
     window.activateWindow()
-    window.motor_choice.setFocus()
-    reached, control = set(), window.focusWidget()
-    while control not in reached:
-        reached.add(control)
-        QTest.keyClick(control, Qt.Key.Key_Tab)
-        control = window.focusWidget()
-    needed = [
-        window.motor_choice, window.cartridge_choice, window.browse_button, window.plane_choice, *window.pivot_boxes,
-        *window.payload_boxes, window.material_choice, window.load_box, window.run_button, window.report_button,
+    # The properties panel shows one part at a time, so each part's controls are checked with it selected.
+    always = [
+        window.browse_button, window.report_button, window.run_button, window.heatmap_checkbox, window.tree,
         window.viewport.plotter, *window.view_buttons.values(), window.edges_checkbox, window.cube_checkbox,
-        window.projection_checkbox, window.model_angle.slider,
+        window.projection_checkbox, window.model_angle.slider, *window.workflow.steps,
     ]
-    assert [c for c in needed if c not in reached] == []
+    for part, controls in (
+        ("motor", [window.motor_choice, window.cartridge_choice]),
+        ("pivot", [window.plane_choice, *window.pivot_boxes]),
+        ("payload", [window.load_box, *window.payload_boxes]),
+        ("material", [window.material_choice]),
+    ):
+        window.select(part)
+        window.browse_button.setFocus()
+        reached, control = set(), window.focusWidget()
+        while control not in reached:
+            reached.add(control)
+            QTest.keyClick(control, Qt.Key.Key_Tab)
+            control = window.focusWidget()
+        assert [c.accessibleName() for c in (*always, *controls) if c not in reached] == [], part
 
     QTest.keyClick(window.run_button, Qt.Key.Key_Space)
     assert window.run is not None
@@ -553,3 +565,118 @@ def test_everything_can_be_reached_and_used_from_the_keyboard(window: MainWindow
     QTest.keyClick(window.viewport.plotter, Qt.Key.Key_Up)
     wait_for_camera(window)
     assert camera_direction(window)[1] == pytest.approx(math.sin(math.radians(15)), abs=1e-6)
+
+
+# -------------------- Workspace: state, workflow and selection --------------------
+
+from gui import main_window as mw  # noqa: E402
+from gui.viewport import SELECTED  # noqa: E402
+from gui.workspace import COMPLETE, PENDING, PROGRESS  # noqa: E402
+
+
+def steps(window: MainWindow) -> list[str]:
+    return [window.workflow.state_of(i) for i in range(4)]
+
+
+def put_pivot_on_the_arm(window: MainWindow) -> None:
+    set_boxes(window.pivot_boxes, geometry.closest_on_arm(window.arm, [0, 0, 0]))
+
+
+def test_the_state_follows_the_settings_and_the_last_run(window: MainWindow) -> None:
+    assert window.sim_state() == mw.READY and steps(window) == [COMPLETE, COMPLETE, PENDING, PENDING]
+    assert window.state_label.accessibleName() == mw.READY
+    window.on_run()
+    assert window.sim_state() == mw.CURRENT and steps(window) == [COMPLETE] * 4
+    window.load_box.setValue(300)
+    assert window.sim_state() == mw.CHANGED and steps(window)[2:] == [PENDING, PENDING]
+    assert "out of date" in window.workflow.guidance.text()
+    window.load_box.setValue(250)
+    assert window.sim_state() == mw.CURRENT
+
+    length = window.arm["arm_length"]
+    set_boxes(window.pivot_boxes, [0, 0.02, 0])
+    set_boxes(window.payload_boxes, [0, length - 0.02, 0])
+    assert window.sim_state() == mw.INCOMPLETE and steps(window)[:2] == [COMPLETE, PROGRESS]
+    assert "Off the arm" in window.pivot_contact.text() and "Off the arm" in window.payload_contact.text()
+    window.arm = None
+    window.on_inputs_changed()
+    assert window.sim_state() == mw.NO_MODEL and steps(window) == [PENDING] * 4
+
+
+def test_a_failed_run_keeps_the_last_results_and_says_so(window: MainWindow, monkeypatch: pytest.MonkeyPatch) -> None:
+    window.on_run()
+    good = window.run
+    window.load_box.setValue(300)
+    monkeypatch.setattr("gui.main_window.solve_beam", lambda *_: 1 / 0)
+    window.on_run()
+    assert window.run is good and window.sim_state() == mw.FAILED
+    assert window.messages[-1][0] == "Simulation Error"
+    assert window.out_of_date.isVisibleTo(window.results_pages) and "failed" in window.out_of_date.text()
+    assert "Simulation failed" in window.log_view.toPlainText()
+    assert not window.heatmap_mode.isEnabled() or not window.heatmap_checkbox.isChecked()
+
+
+def test_stale_results_are_never_drawn_as_current(window: MainWindow) -> None:
+    window.results_tabs.setCurrentWidget(window.section_view)
+    window.heatmap_checkbox.setChecked(True)
+    window.on_run()
+    assert window.section_view._last_snapshot is not None and window.viewport._heatmap_visible
+    window.load_box.setValue(400)
+    assert window.section_view._last_snapshot is None, "the cross-section clears"
+    assert not window.viewport._heatmap_visible, "the heatmap goes"
+    window.on_run()
+    assert window.section_view._last_snapshot is not None and window.viewport._heatmap_visible
+    window.heatmap_checkbox.setChecked(False)
+
+
+def test_the_tree_the_panel_and_the_view_select_the_same_part(window: MainWindow) -> None:
+    for key in ("arm", "pivot", "motor", "payload", "material", "assembly"):
+        window.tree.setCurrentItem(window.tree.items[key])
+        assert window.selected == key
+        assert window.property_pages.currentWidget() is window.pages[key].parentWidget()
+        assert window.viewport._selected == (key if key in ("arm", "pivot", "payload") else None)
+    window.viewport.picked.emit("payload")
+    assert window.tree.currentItem() is window.tree.items["payload"]
+    assert window.viewport.payload.prop.color == pv.Color(SELECTED["payload"])
+    window.viewport.picked.emit(None)
+    assert window.selected == "assembly" and window.viewport._selected is None
+
+
+def test_clicking_in_the_view_picks_what_is_drawn_there(window: MainWindow) -> None:
+    put_pivot_on_the_arm(window)
+    view = window.viewport
+    view.plotter._render()
+    ratio = window.devicePixelRatioF()
+
+    def device(place: ArrayLike) -> tuple[int, int]:
+        point = spot(window, place)
+        return round(point.x() * ratio), round((view.plotter.height() - point.y()) * ratio)
+
+    assert view.part_at(*device(view.payload_place)) == "payload"
+    assert view.part_at(*device(view._to_room(window.read_inputs().pivot_position))) == "pivot"
+    on_metal = geometry.closest_on_arm(window.arm, [0, 0.25, -0.01])
+    assert view.part_at(*device(view._to_room(on_metal))) == "arm"
+    assert view.part_at(5, 5) is None
+
+    QTest.mouseClick(view.plotter, LEFT, pos=spot(window, view._to_room(on_metal)))
+    settle()
+    assert window.selected == "arm"
+    QTest.mouseClick(view.plotter, LEFT, pos=QPoint(8, 8))
+    settle()
+    assert window.selected == "assembly", "a click on empty space selects nothing"
+
+
+def test_workflow_steps_go_to_their_place(window: MainWindow) -> None:
+    window.workflow.steps[0].click()
+    assert window.selected == "arm"
+    window.workflow.steps[1].click()
+    assert window.selected in ("pivot", "payload")
+    window.results_tabs.setCurrentWidget(window.log_view)
+    window.workflow.steps[3].click()
+    assert window.results_tabs.currentWidget() is window.results_pages
+
+
+def test_the_summary_matches_the_verdicts(window: MainWindow) -> None:
+    window.on_run()
+    assert window.summary.text() == mw.summary_text(window.run.assessment)
+    assert "torque capacity below 33°" in window.summary.text()

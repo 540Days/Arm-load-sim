@@ -109,7 +109,7 @@ The cartridge's ratio is already inside these figures, so it isn't applied again
 
 What the columns mean:
 
-{_bullets(f"**{name}:** {note}" for name, note in COLUMN_NOTES)}
+{_bullets(f"**{name}:** {note.replace(chr(10), ' ')}" for name, note in COLUMN_NOTES)}
 
 What each result means:
 

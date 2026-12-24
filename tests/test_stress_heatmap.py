@@ -155,3 +155,40 @@ def test_real_arm_heatmap_is_close_to_engine_max(arm) -> None:
     hm = StressHeatmap(arm)
     values = hm.scalar_values(inputs, beam, 0, HeatmapMode.NORMAL_STRESS)
     assert np.max(np.abs(values)) == pytest.approx(pose["max_stress"], rel=0.10)
+
+
+# -------------------- What the colours show --------------------
+
+from visualisation.stress_heatmap import (  # noqa: E402
+    SAFETY_CMAP, STRESS_CMAP, display_values, safety_display_range,
+)
+
+
+def test_the_colour_scale_runs_blue_to_red_with_no_white() -> None:
+    colours = STRESS_CMAP(np.linspace(0, 1, 256))[:, :3]
+    low, high = colours[0], colours[-1]
+    assert low[2] > low[0] and high[0] > high[2], "low stress is blue, high stress is red"
+    assert np.linalg.norm(colours - 1, axis=1).min() > 0.5, "no white anywhere on the scale"
+    steps = np.linalg.norm(np.diff(colours, axis=0), axis=1)
+    assert steps.max() < 0.05, "continuous, not bands"
+    assert np.allclose(SAFETY_CMAP(0.0), STRESS_CMAP(1.0)), "a low safety factor is red"
+    bad = np.array(STRESS_CMAP.get_bad()[:3])
+    assert np.abs(colours - bad).max(axis=1).min() > 0.1, "missing data has its own colour, off the scale"
+
+
+def test_stress_shows_as_its_size_in_mpa_and_missing_stays_missing() -> None:
+    signed = np.array([-3e6, 0.0, 1.5e6, np.nan])
+    shown, (low, high), capped = display_values(signed, HeatmapMode.NORMAL_STRESS)
+    assert shown[:3] == pytest.approx([3.0, 0.0, 1.5]) and np.isnan(shown[3])
+    assert (low, high) == (0.0, 3.0) and not capped
+    assert signed[0] == -3e6, "the values worked out are left alone"
+
+    factors = np.array([2.0, 300.0, np.inf, np.nan])
+    shown, scale, capped = display_values(factors, HeatmapMode.SAFETY_FACTOR)
+    assert scale == safety_display_range(factors) and capped
+    assert shown[:3] == pytest.approx([2.0, scale[1], scale[1]]) and np.isnan(shown[3])
+
+
+def test_zero_stress_still_has_a_scale() -> None:
+    shown, (low, high), _ = display_values(np.zeros(4), HeatmapMode.NORMAL_STRESS)
+    assert low < high and (shown == 0).all()

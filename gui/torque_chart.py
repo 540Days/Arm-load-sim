@@ -11,7 +11,7 @@ from matplotlib.ticker import MaxNLocator
 from PySide6.QtGui import QResizeEvent, QShowEvent
 from PySide6.QtWidgets import QSizePolicy
 
-from gui.theme import CURVE, QUIET, STATUS, TEXT
+from gui.theme import CURVE, GRID, LINE, PANEL, QUIET, STATUS, TEXT
 from simulation.engine import Assessment
 
 LEFT, RIGHT, TOP, BOTTOM = 40, 16, 40, 42      # space around the plot, in pixels
@@ -25,8 +25,8 @@ class TorqueChart(FigureCanvasQTAgg):
     """Torque needed at each arm angle, against what the motor can give."""
 
     def __init__(self) -> None:
-        super().__init__(Figure(facecolor="white"))
-        self._axes = self.figure.add_subplot()
+        super().__init__(Figure(facecolor=PANEL))
+        self._axes = self.figure.add_subplot(facecolor=PANEL)
         self._assessment = None
         self._ends = ("0° level", "90° upright")
         self._angle = 0
@@ -70,14 +70,14 @@ class TorqueChart(FigureCanvasQTAgg):
         axes.set_xlim(angles[0], angles[-1])
         axes.set_ylim(0, self._top)
         axes.spines[["left", "right", "top"]].set_visible(False)
-        axes.spines["bottom"].set_color("#cfcfca")
+        axes.spines["bottom"].set_color(LINE)
         axes.yaxis.set_major_locator(MaxNLocator(nbins=4, steps=[1, 2, 2.5, 5, 10]))
         axes.set_xticks([0, 30, 60, 90], [self._ends[0], "30°", "60°", self._ends[1]])
         axes.tick_params(length=0, labelsize=12 * POINT, labelcolor=QUIET, labelfontfamily=FONT)
         first, *_, last = axes.get_xticklabels()
         first.set_horizontalalignment("left")
         last.set_horizontalalignment("right")
-        axes.grid(axis="y", color="#e6e6e2", linewidth=0.8)
+        axes.grid(axis="y", color=GRID, linewidth=0.8)
         axes.set_axisbelow(True)
         self._text("Torque needed, N·m", (0, 1), (-30, 20), xycoords="axes fraction")
         self._text("Arm angle", (0.5, 0), (0, -36), xycoords="axes fraction", ha="center")
@@ -107,7 +107,7 @@ class TorqueChart(FigureCanvasQTAgg):
             self._label_stall(result, lines, ink)
 
         self._stem, = axes.plot([], [], color=QUIET, linewidth=0.8, zorder=3.5)
-        self._dot, = axes.plot([], [], "o", markersize=9 * POINT, color=CURVE, markeredgecolor="white",
+        self._dot, = axes.plot([], [], "o", markersize=9 * POINT, color=CURVE, markeredgecolor=PANEL,
                                markeredgewidth=1.6 * POINT, clip_on=False, zorder=4)
         self._value = self._text("", (0, self._top), (0, 4), colour=TEXT, size=13, va="bottom")
         self._place_dot()
@@ -129,7 +129,9 @@ class TorqueChart(FigureCanvasQTAgg):
         spots = np.linspace(9, self._height - 9, 60)
         room = [min(abs(spot - t) for t in taken) for spot in spots]
         clear = [spot for spot, gap in zip(spots, room) if gap >= 12]
-        spot = clear[0] if clear else spots[int(np.argmax(room))]
+        if not clear:
+            return   # a short chart has no room: the shaded zone and the motor's verdict still say it
+        spot = clear[0]
         self._text(result.motor.headline, (start if on_left else end, spot / self._height * self._top),
                    (6 if on_left else -6, 0), colour=ink, ha="left" if on_left else "right", va="center")
 

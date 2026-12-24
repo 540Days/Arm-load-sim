@@ -30,28 +30,43 @@ Pose = dict[str, float]      # what analyse_pose returns
 Range = tuple[float, float]  # from one arm angle to another, in degrees
 
 COLUMNS = (
-    "Arm angle", "Torque needed, N·m", "Stall torque used (%)", "Motor speed, rpm",
-    "Peak stress (MPa)", "Yield safety factor", "Result",
+    "Arm position (°)", "Required motor torque (N·m)", "Motor capacity used (%)", "Estimated motor speed (RPM)",
+    "Maximum stress (MPa)", "Structural safety factor", "Assessment",
 )
 
-# What the less obvious columns mean, for the table's tooltips and the report.
+# What the less obvious columns mean, for the table's tooltips and the report. One line per point.
 COLUMN_NOTES = (
-    ("Stall torque used (%)",
-     "The torque needed as a share of the motor's stall torque. Below 100% the motor can hold the arm, "
-     "at 100% it reaches its stall limit, and above 100% it can't. The motor already slows down past "
-     "VEX's slow-down point, well below 100%: see Motor speed."),
-    ("Peak stress (MPa)", "The highest stress anywhere in the arm at this angle."),
-    ("Yield safety factor",
-     "The metal's yield strength divided by the peak stress. Below 1 the metal passes its yield strength, "
-     "at 1 it just reaches it, and above 1 it stays below it. Shown as ≥100 when it is 100 or more."),
+    ("Required motor torque (N·m)",
+     "Torque the motor must give to hold the arm still at this position,\n"
+     "from the payload and the arm's own weight."),
+    ("Motor capacity used (%)",
+     "Required motor torque as a percentage of the modelled motor stall torque.\n"
+     "Below 100%: below the modelled stall limit.\n"
+     "100%: reaches the modelled stall limit.\n"
+     "Above 100%: exceeds the modelled stall limit.\n"
+     "The motor already slows down well below 100%: see Estimated motor speed."),
+    ("Estimated motor speed (RPM)",
+     "Fastest speed while giving the required torque, from VEX's published motor curves.\n"
+     "Rounded down to 5 rpm."),
+    ("Maximum stress (MPa)", "The highest calculated stress anywhere in the arm at this position."),
+    ("Structural safety factor",
+     "Yield strength divided by the calculated maximum stress.\n"
+     "Below 1.0: calculated stress exceeds the material's yield strength.\n"
+     "1.0: reaches the yield threshold.\n"
+     "Above 1.0: below the calculated yield threshold.\n"
+     "Shown as ≥100 when it is 100 or more."),
 )
+
+# What each result is called on screen and in the report.
+ASSESSMENT = {"Pass": "OK", "Warning": "SLOW", "Stall": "STALL", "Limit": "LIMIT", "Fail": "FAIL"}
 
 STATUS_RULES = (
-    ("Pass", "The motor is at or below VEX's slow-down point and the metal is below its yield point."),
-    ("Warning", "The motor still holds, but it is past its slow-down point and turns slower."),
-    ("Stall", "The arm needs as much torque as the motor's limit, or more."),
-    ("Limit", "The exact angle where the motor reaches its limit."),
-    ("Fail", "The metal passes its yield point and bends for good."),
+    ("OK", "Within the modelled limits: the motor is at or below VEX's slow-down point and the stress "
+           "is below the material's yield strength."),
+    ("SLOW", "The motor still holds, but it is past its slow-down point and turns slower."),
+    ("STALL", "Required motor torque reaches or exceeds its modelled capacity (the stall torque)."),
+    ("LIMIT", "The exact position where the required torque reaches the motor's stall torque."),
+    ("FAIL", "Calculated stress reaches or exceeds the material's yield strength."),
 )
 
 LIMITATIONS = (
@@ -348,8 +363,13 @@ class Row:
         digits = 0 if self.is_limit else digits_beside(percent, 100, 0)
         return (
             angle_text(self.angle), f"{self.torque:.2f}", f"{percent:.{digits}f}%", speed,
-            f"{self.stress / 1e6:.1f}", safety_text(self.safety_factor), self.result,
+            f"{self.stress / 1e6:.1f}", safety_text(self.safety_factor), self.assessment,
         )
+
+    @property
+    def assessment(self) -> str:
+        """The result as the table and the report name it, such as OK or STALL + FAIL."""
+        return " + ".join(ASSESSMENT[part] for part in self.result.split(" + "))
 
 
 @dataclass(frozen=True)

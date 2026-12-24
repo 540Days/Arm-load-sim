@@ -47,7 +47,7 @@ def test_every_row_equals_the_tables_own_text(arm: Arm, tmp_path: Path) -> None:
 def test_stress_and_sag_are_kept_for_every_angle(arm: Arm, tmp_path: Path) -> None:
     result, text = report_for(arm, tmp_path, load_mass=1.0)
     headings, _, *rows = table_in(text)
-    assert headings[4] == "Peak stress (MPa)" and headings[7:] == ["Sag at payload, mm"]
+    assert headings[4] == "Maximum stress (MPa)" and headings[7:] == ["Sag at payload, mm"]
     assert [row[4] for row in rows] == [f"{r.stress / 1e6:.1f}" for r in result.rows]
     assert [row[7:] for row in rows] == [[f"{r.sag * 1000:.2f}"] for r in result.rows]
 

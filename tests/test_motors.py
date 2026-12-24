@@ -109,10 +109,10 @@ def test_the_limiting_part_is_named(arm: Arm) -> None:
 
 def test_text_for_the_table_and_report(arm: Arm) -> None:
     rows = {round(r.angle): r.text() for r in judged(arm, load_mass=0.25).rows}
-    assert rows[0] == ("0°", "1.25", "119%", "stopped", "3.4", "57", "Stall")
-    assert rows[33] == ("33°", "1.05", "100%", "", "2.9", "67", "Limit")
-    assert rows[40] == ("40°", "0.96", "91%", "125", "2.7", "73", "Warning")
-    assert rows[90] == ("90°", "0.00", "0%", "200", "0.1", "≥100", "Pass")
+    assert rows[0] == ("0°", "1.25", "119%", "stopped", "3.4", "57", "STALL")
+    assert rows[33] == ("33°", "1.05", "100%", "", "2.9", "67", "LIMIT")
+    assert rows[40] == ("40°", "0.96", "91%", "125", "2.7", "73", "SLOW")
+    assert rows[90] == ("90°", "0.00", "0%", "200", "0.1", "≥100", "OK")
 
 
 def test_rounding_never_hides_which_side_of_a_limit_a_number_is_on(arm: Arm) -> None:
@@ -154,4 +154,42 @@ def test_table_numbers_are_the_same_sums_as_before(arm: Arm) -> None:
 def test_peak_stress_is_shown_in_mpa() -> None:
     row = Row(10, 0.5, 0.4, 200, 12_345_678, 15.6, 0.001, "Pass", "Pass")
     assert row.text()[4] == "12.3"
-    assert dict(zip(COLUMNS, row.text()))["Peak stress (MPa)"] == "12.3"
+    assert dict(zip(COLUMNS, row.text()))["Maximum stress (MPa)"] == "12.3"
+
+
+# -------------------- How results are named and summed up --------------------
+
+from gui.results_table import summary_text  # noqa: E402
+from simulation.engine import ASSESSMENT, STATUS_RULES, Verdict  # noqa: E402
+
+
+def test_each_result_has_one_name_and_both_problems_show() -> None:
+    names = {"Pass": "OK", "Warning": "SLOW", "Stall": "STALL", "Limit": "LIMIT", "Fail": "FAIL"}
+    assert ASSESSMENT == names and [name for name, _ in STATUS_RULES] == list(names.values())
+    for motor, metal, shown in (
+        ("Pass", "Pass", "OK"), ("Warning", "Pass", "SLOW"), ("Stall", "Fail", "STALL + FAIL"),
+        ("Pass", "Fail", "FAIL"), ("Limit", "Fail", "LIMIT + FAIL"),
+    ):
+        row = Row(0, 1, 0.5, 100, 1e6, 2, 0, motor, metal)
+        assert row.text()[-1] == row.assessment == shown
+
+
+@pytest.mark.parametrize("load, says", [
+    (0.05, ("remains structurally within", ", but the motor slows down below 16°, though it still holds the arm")),
+    (0.25, ("remains structurally within", ", but the motor exceeds its torque capacity below 33°")),
+])
+def test_the_summary_comes_from_the_results(arm: Arm, load: float, says: tuple[str, ...]) -> None:
+    text = summary_text(judged(arm, load_mass=load))
+    assert all(part in text for part in says), text
+
+
+def test_the_summary_names_a_metal_failure() -> None:
+    def summary(motor: Verdict, metal: Verdict) -> str:
+        return summary_text(type("A", (), {"motor": motor, "metal": metal})())
+
+    fails = Verdict("Fail", "Fails below 20°", "Lowest safety factor 0.6")
+    holds = Verdict("Pass", "Holds at every angle", "Needs 0.1, gives 1.05 N·m")
+    stalls = Verdict("Stall", "Stalls at every angle", "Needs 3, gives 1.05 N·m")
+    assert summary(holds, fails) == ("The calculated stress exceeds the material's yield strength below 20° "
+                                     "(lowest safety factor 0.6), but the motor holds it at every position at full speed.")
+    assert summary(stalls, fails).endswith(", and the motor exceeds its torque capacity at every angle.")

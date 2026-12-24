@@ -18,13 +18,46 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from gui.theme import ACCENT, ROW, ROW_LINE, TEXT, icon_path, status_style
-from simulation.engine import COLUMN_NOTES, COLUMNS, STATUS_RULES, Row, Verdict
+from gui.theme import ACCENT, PANEL, ROW, ROW_LINE, STATUS, TEXT, icon_path, status_style
+from simulation.engine import ASSESSMENT, COLUMN_NOTES, COLUMNS, STATUS_RULES, Assessment, Row, Verdict
 
-ROW_HEIGHT = 21
+ROW_HEIGHT = 22
 SPACE = 9            # pixels either side of a cell's text
-RESULT_WIDTH = 130   # room for the longest result, "Warning + Fail"
-RULES = "<br>".join(f"<b>{name}:</b> {rule}" for name, rule in STATUS_RULES)
+RESULT_WIDTH = 130   # room for the longest result, "STALL + FAIL"
+RULES = "<br>".join(f"<b>{name}</b> — {rule}" for name, rule in STATUS_RULES)
+NOTES = {name: f"<b>{name}</b><br>" + note.replace("\n", "<br>") for name, note in COLUMN_NOTES}
+NOTES[COLUMNS[-1]] = f"<b>{COLUMNS[-1]}</b><br>{RULES}<br>A row can show more than one."
+STATUS_OF = {label: status for status, label in ASSESSMENT.items()}
+
+
+def heading(name: str) -> str:
+    """A column name on two lines, with its unit on the second: the table stays narrow."""
+    return name.replace(" (", "\n(")
+
+
+def summary_text(assessment: Assessment) -> str:
+    """One or two sentences on what the run found, from its own verdicts."""
+    motor, metal = assessment.motor, assessment.metal
+
+    def where(headline: str, start: str) -> str:
+        return headline[len(start):].strip()
+
+    if metal.status == "Fail":
+        structure = (
+            "The calculated stress exceeds the material's yield strength "
+            f"{where(metal.headline, 'Fails')} ({metal.detail.lower()})"
+        )
+    else:
+        structure = f"The arm remains structurally within the modelled yield limit ({metal.detail.lower()})"
+    if motor.status == "Stall":
+        drive = f"the motor exceeds its torque capacity {where(motor.headline, 'Stalls')}"
+    elif motor.status == "Warning":
+        drive = f"the motor slows down {where(motor.headline, 'Holds, but slows')}, though it still holds the arm"
+    else:
+        drive = "the motor holds it at every position at full speed"
+    # "but" when one part is within its limits and the other isn't.
+    joiner = ", but " if (metal.status == "Fail") != (motor.status != "Pass") else ", and "
+    return f"{structure}{joiner}{drive}."
 
 
 class VerdictBox(QFrame):
@@ -68,7 +101,7 @@ class Cells(QStyledItemDelegate):
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         painter.save()
         table, rect = self.parent(), option.rect
-        painter.fillRect(rect, QColor(ROW if index.row() == table.lit else "white"))
+        painter.fillRect(rect, QColor(ROW if index.row() == table.lit else PANEL))
         if index.row() < table.rowCount() - 1:
             painter.setPen(QColor(ROW_LINE))
             painter.drawLine(rect.bottomLeft(), rect.bottomRight())
@@ -81,11 +114,11 @@ class Cells(QStyledItemDelegate):
         painter.setFont(font)
         ink = index.data(Qt.ItemDataRole.ForegroundRole)
         painter.setPen(ink.color() if ink is not None else QColor(TEXT))
-        side = index.data(Qt.ItemDataRole.TextAlignmentRole)
-        painter.drawText(rect.adjusted(SPACE, 0, -SPACE, 0), side, index.data())
-        icon = index.data(Qt.ItemDataRole.DecorationRole)
-        if icon is not None:
-            _paint_icon(painter, icon, rect, index.data())
+        if index.column() == len(COLUMNS) - 1:
+            _paint_badges(painter, rect, index.data())
+        else:
+            side = index.data(Qt.ItemDataRole.TextAlignmentRole)
+            painter.drawText(rect.adjusted(SPACE, 0, -SPACE, 0), side, index.data())
         painter.restore()
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
@@ -93,20 +126,40 @@ class Cells(QStyledItemDelegate):
 
 
 class Headings(QHeaderView):
-    """The table's headings, with an info icon beside Result."""
+    """The table's headings, with an info icon beside each one that has a note."""
 
     def paintSection(self, painter: QPainter, rect: QRect, index: int) -> None:
         painter.save()
         super().paintSection(painter, rect, index)
         painter.restore()
-        if index == len(COLUMNS) - 1:
-            painter.setFont(self.font())
-            _paint_icon(painter, QIcon(icon_path("info")), rect, COLUMNS[-1])
+        if COLUMNS[index] in NOTES:
+            font = self.font()
+            font.setBold(True)
+            painter.setFont(font)
+            lines = heading(COLUMNS[index]).split("\n")
+            wide = max(painter.fontMetrics().horizontalAdvance(line) for line in lines)
+            left = rect.right() - SPACE - wide - 18
+            QIcon(icon_path("info")).paint(painter, QRect(left, rect.center().y() - 6, 13, 13))
 
 
-def _paint_icon(painter: QPainter, icon: QIcon, rect: QRect, text: str) -> None:
-    left = rect.right() - SPACE - painter.fontMetrics().horizontalAdvance(text) - 18
-    icon.paint(painter, QRect(left, rect.center().y() - 6, 13, 13))
+def _paint_badges(painter: QPainter, rect: QRect, text: str) -> None:
+    """OK, SLOW, STALL, LIMIT or FAIL as small coloured labels, right-aligned. A row can have two."""
+    font = painter.font()
+    font.setBold(True)
+    font.setPixelSize(11)
+    painter.setFont(font)
+    metrics = painter.fontMetrics()
+    right = rect.right() - SPACE
+    for label in reversed(text.split(" + ")):
+        background, ink, _, _ = STATUS[STATUS_OF[label]]
+        width = metrics.horizontalAdvance(label) + 12
+        badge = QRect(right - width, rect.center().y() - 8, width, 16)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(background))
+        painter.drawRoundedRect(badge, 3, 3)
+        painter.setPen(QColor(ink))
+        painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, label)
+        right -= width + 4
 
 
 class ResultsTable(QTableWidget):
@@ -124,13 +177,13 @@ class ResultsTable(QTableWidget):
         self.lit = None            # the row for the arm angle shown
         self.bold_rows = set()     # the exact limits
 
-        for i, heading in enumerate(COLUMNS):
-            item = QTableWidgetItem(heading)
+        for i, name in enumerate(COLUMNS):
+            item = QTableWidgetItem(heading(name))
             side = Qt.AlignmentFlag.AlignLeft if i == 0 else Qt.AlignmentFlag.AlignRight
             item.setTextAlignment(side | Qt.AlignmentFlag.AlignVCenter)
-            item.setToolTip(dict(COLUMN_NOTES).get(heading, ""))
+            item.setToolTip(NOTES.get(name, ""))
+            item.setData(Qt.ItemDataRole.AccessibleTextRole, name)
             self.setHorizontalHeaderItem(i, item)
-        self.horizontalHeaderItem(len(COLUMNS) - 1).setToolTip(RULES)
 
         header = self.horizontalHeader()
         header.setHighlightSections(False)
@@ -159,15 +212,13 @@ class ResultsTable(QTableWidget):
         self.bold_rows = {i for i, row in enumerate(rows) if row.is_limit}
         self.setRowCount(len(rows))
         for i, row in enumerate(rows):
-            _, _, ink, icon = status_style(row.result)
             for column, text in enumerate(row.text()):
                 item = QTableWidgetItem(text)
                 side = Qt.AlignmentFlag.AlignLeft if column == 0 else Qt.AlignmentFlag.AlignRight
                 item.setTextAlignment(side | Qt.AlignmentFlag.AlignVCenter)
                 self.setItem(i, column, item)
-            result = self.item(i, len(COLUMNS) - 1)
-            result.setForeground(QColor(ink))
-            result.setIcon(QIcon(icon_path(icon)))
+            self.item(i, len(COLUMNS) - 1).setToolTip(
+                "<br>".join(f"<b>{label}</b> — {dict(STATUS_RULES)[label]}" for label in row.assessment.split(" + ")))
         self.updateGeometry()
 
     def light_up(self, index: int) -> None:

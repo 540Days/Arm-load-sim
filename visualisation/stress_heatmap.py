@@ -24,6 +24,7 @@ from typing import Any
 
 import numpy as np
 import pyvista as pv
+from matplotlib.colors import Colormap, LinearSegmentedColormap
 
 from simulation.engine import Beam, Inputs
 from simulation.geometry import Arm
@@ -36,11 +37,31 @@ SAFETY_DISPLAY_CAP = 50.0
 # ...and never starts above this, which the results table already shows as ≥100
 SAFE_ENOUGH = 100.0
 
-STRESS_CMAP = "coolwarm"      # signed normal stress: blue compression, red tension
-SAFETY_CMAP = "viridis_r"     # lower safety factor = warmer / more alarming
+# One continuous scale, low to high: blue, light blue, green, yellow, red. There is no white in it,
+# so blue always means low stress. Stress is drawn by its size, tension and compression alike, so high
+# stress is red. For safety factors the scale is turned round: a low factor is red.
+SCALE = ("#2457D6", "#5AB4F0", "#3FBF68", "#F2D33C", "#E23D2E")
+# Missing values, if any ever came, show in this grey, which isn't on the scale.
+MISSING_COLOUR = "#5A5F6A"
+STRESS_CMAP: Colormap = LinearSegmentedColormap.from_list("stress", SCALE, N=256).with_extremes(bad=MISSING_COLOUR)
+SAFETY_CMAP: Colormap = STRESS_CMAP.reversed()
 
-STRESS_TITLE = "Normal stress (Pa)"
+STRESS_TITLE = "Stress (MPa)"
 SAFETY_TITLE = "Safety factor"
+
+
+def display_values(values: np.ndarray, mode: "HeatmapMode") -> tuple[np.ndarray, tuple[float, float], bool]:
+    """What the colours show, their range, and whether the top is capped. Shared by the 3D view
+    and the section view. Only the drawing changes: stress becomes its size in MPa, and safety
+    factors past the top of the range are drawn at the top. Missing values stay missing.
+    """
+    if mode == HeatmapMode.NORMAL_STRESS:
+        shown = np.abs(values) / 1e6
+        top = np.nanmax(shown) if np.isfinite(shown).any() else 0.0
+        return shown, (0.0, max(float(top), MIN_STRESS_PLOT / 1e6)), False
+    low, high = safety_display_range(values)
+    capped = bool((values[~np.isnan(values)] > high).any())
+    return np.where(np.isnan(values), np.nan, np.clip(values, low, high)), (low, high), capped
 
 
 def safety_display_range(values: np.ndarray) -> tuple[float, float]:
@@ -235,29 +256,16 @@ class StressHeatmap:
         """
         values = self.scalar_values(inputs, beam, angle_deg, mode)
         array_name = mode.value
-
-        if mode == HeatmapMode.NORMAL_STRESS:
-            cmap = STRESS_CMAP
-            title = STRESS_TITLE
-            # Symmetric scale around zero, with a small floor so the scale
-            # does not collapse when stress is negligible.
-            amax = max(np.nanmax(np.abs(values)), MIN_STRESS_PLOT)
-            scalar_range = (-amax, amax)
-        else:
-            cmap = SAFETY_CMAP
-            title = SAFETY_TITLE
-            scalar_range = safety_display_range(values)
-
-        # Clamp safety-factor infinities to the display range so the mapper
-        # receives finite values while the scalar bar still spans the useful band.
-        if mode == HeatmapMode.SAFETY_FACTOR:
-            values = np.clip(values, scalar_range[0], scalar_range[1])
+        stress = mode == HeatmapMode.NORMAL_STRESS
+        cmap, title = (STRESS_CMAP, STRESS_TITLE) if stress else (SAFETY_CMAP, SAFETY_TITLE)
+        values, scalar_range, capped = display_values(values, mode)
 
         mesh.point_data[array_name] = values
         mesh.set_active_scalars(array_name, preference="point")
 
         lut = pv.LookupTable(cmap=cmap)
         lut.SetRange(*scalar_range)
+        lut.nan_color = MISSING_COLOUR
 
         mapper = actor.GetMapper()
         mapper.SetScalarModeToUsePointData()
@@ -277,6 +285,10 @@ class StressHeatmap:
             position_y=0.25,
             label_font_size=12,
             title_font_size=13,
+            color="#E6E9EF",
+            fmt="%.1f",
+            n_labels=5,
+            nan_annotation=bool(np.isnan(values).any()),
         )
 
         return {
@@ -284,6 +296,7 @@ class StressHeatmap:
             "peak": self.peak(),
             "mode": mode,
             "scalar_range": scalar_range,
+            "capped": capped,
         }
 
     @staticmethod

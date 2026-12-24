@@ -38,28 +38,36 @@ The first start after installing is slow, because macOS checks the new files. Af
 
 ## Use
 
-1. **Motor.** Pick 11 W with a 100, 200 or 600 rpm cartridge, or the 5.5 W motor.
-2. **Import arm.** Choose an STL. The app shows the size, the units it assumed and the metal's thickness, so check those first. The longest side is taken as the arm's length.
-3. **Mechanical Reference Points.** Choose the plane the arm swings in, then set the pivot and the payload. You can also drag the orange sphere. At least one of the two must be on the metal, within 1 mm, or Run refuses. The payload starts on the metal at the tip.
-4. **Inputs + run.** Choose the material and the load, then press Run.
-5. **Results tab.** Read the two verdicts, then move the slider to follow one angle through the chart and the table.
-6. **Report.** Save the same results as a Markdown file.
+The window is laid out like a small CAD program: functions along the top, the model tree on the left, the 3D view in the middle, the selected part's properties on the right, and results, the torque chart, the cross-section and a log along the bottom. The panels can be resized by dragging their edges. The strip under the top bar shows the four steps, **01 Import → 02 Configure → 03 Simulate → 04 Results**, how far each has got, and a hint about what to do next. Click a step to go to it.
+
+1. **Import.** File › Import STL. Check the size, units and metal thickness under Assembly or Arm member. The longest side is taken as the arm's length.
+2. **Configure.** Select a part in the model tree, in the top bar, or by clicking it in the 3D view, and edit it on the right:
+   - **Shoulder pivot:** position, and the plane the arm swings in. **Drive motor:** 11 W with a 100, 200 or 600 rpm cartridge, or the 5.5 W motor.
+   - **Payload:** mass and position. You can also drag the orange sphere. At least one of the pivot and the payload must be on the metal, within 1 mm, or Run refuses. Each one's panel says whether it is on the arm. The payload starts on the metal at the tip.
+   - **Material:** the arm's material and its properties.
+   Values the app estimated or read off a graph say so beside them.
+3. **Simulate.** Press Run.
+4. **Results.** Read the summary and the two verdicts, then move the arm-angle slider to follow one angle through the chart, the table, the heatmap and the cross-section. Hover over a column heading for what it means. File › Export report saves the same results as Markdown.
+
+Only the arm, the pivot and the payload are drawn, so only they can be picked in the 3D view. The motor and the material are settings of the model, shown in grey in the tree. Hovering over a part lights it up and says what it is.
 
 In the 3D view, right-drag orbits, middle-drag pans and the wheel zooms. From the keyboard, the arrow keys turn the view and plus and minus zoom.
 
-After a run, a new motor updates the results at once, and so does letting go of the payload. Any other change marks them out of date until you press Run.
+After a run, a new motor updates the results at once, and so does letting go of the payload. Any other change marks them out of date until you press Run: the status bar says so, and the heatmap and cross-section are hidden. A run that fails keeps the last good results, marked out of date, and writes the error to the Log tab.
+
+The stress heatmap, and the cross-section, colour the arm from blue (low stress) through green and yellow to red (high stress), in MPa. Stress is shown by its size, so tension and compression look the same. For safety factors the scale turns round: red is a low factor.
 
 ## What the results mean
 
 | Result | Meaning |
 |---|---|
-| Pass | The motor is at or below VEX's slow-down point and the metal is below its yield point |
-| Warning | The motor still holds, but it is past its slow-down point and turns slower |
-| Stall | The arm needs as much torque as the motor's limit, or more |
-| Limit | The exact angle where the motor reaches its limit |
-| Fail | The metal passes its yield point and bends for good |
+| OK | Within the modelled limits: the motor is at or below VEX's slow-down point and the stress is below the yield strength |
+| SLOW | The motor still holds, but it is past its slow-down point and turns slower |
+| STALL | The required torque reaches or exceeds the motor's stall torque |
+| LIMIT | The exact angle where the required torque reaches the stall torque |
+| FAIL | The calculated stress reaches or exceeds the material's yield strength |
 
-A row can show Stall and Fail together.
+A row can show STALL and FAIL together.
 
 ## How it works
 
@@ -88,11 +96,13 @@ A row can show Stall and Fail together.
 | `simulation/engine.py` | Loads, beam model, results and their rules |
 | `simulation/motor_specs.py` | Motors and cartridges |
 | `simulation/materials.py` | Metals |
-| `gui/main_window.py` | Left panel, tabs, and what each control does |
+| `gui/main_window.py` | The workspace: panels, properties, and what each control does |
+| `gui/workspace.py` | Top bar, workflow steps and model tree |
 | `gui/viewport.py`, `gui/view_cube.py` | 3D view and the cube in its corner |
-| `gui/results_table.py`, `gui/torque_chart.py` | Results tab |
+| `gui/results_table.py`, `gui/torque_chart.py` | Results table, summary and torque chart |
 | `gui/theme.py`, `gui/icons/` | Colours and icons |
 | `visualisation/force_display.py` | Force arrow and its label |
+| `visualisation/stress_heatmap.py`, `visualisation/section_view.py` | Stress heatmap and cross-section, and their shared colour scale |
 | `reports/report_generator.py` | Saved report |
 | `tests/` | Tests |
 | `build_app.sh`, `build_app.bat`, `Arm Load Simulator.spec` | Building the shareable app (see [PACKAGING.md](PACKAGING.md)) |

@@ -15,30 +15,36 @@ import numpy as np
 import pyvista as pv
 from numpy.typing import ArrayLike
 from PySide6.QtCore import QEasingCurve, QEvent, QObject, Qt, QVariantAnimation, Signal
-from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QFrame, QLabel, QVBoxLayout, QWidget
+from PySide6.QtGui import QCursor, QGuiApplication
+from PySide6.QtWidgets import QFrame, QLabel, QToolTip, QVBoxLayout, QWidget
 from pyvistaqt import QtInteractor
 from scipy.spatial.transform import Rotation, Slerp
 from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
-from vtkmodules.vtkRenderingCore import VTKIS_PAN, VTKIS_ROTATE
+from vtkmodules.vtkRenderingCore import VTKIS_NONE, VTKIS_PAN, VTKIS_ROTATE
 
-from gui.theme import AXIS_COLOURS
+from gui.theme import ACCENT, AXIS_COLOURS, WINDOW
 from gui.view_cube import FACE_DIRECTIONS, ViewCube
 from simulation.engine import Beam, Inputs, payload_force
-from simulation.geometry import PIVOT_AXIS, SWING_PLANES, Arm, arm_pose, ray_intersect_arm
+from simulation.geometry import PIVOT_AXIS, SWING_PLANES, Arm, arm_pose, plane_label, ray_intersect_arm
 from visualisation.force_display import LONGEST, ForceDisplay, Label, draw_on_top
 from visualisation.stress_heatmap import HeatmapMode, StressHeatmap
 
-BACKGROUND = "#252525"
+BACKGROUND = WINDOW
 ARM_COLOUR = "#B8C0CC"
 PAYLOAD_COLOUR = "#FF8C32"
+PIVOT_COLOUR = "#FFFFFF"
+# A part under the pointer, and the selected part. The arm keeps its heatmap colours either way.
+HOVER = {"arm": "#D6DEEA", "pivot": "#9CC6FF", "payload": "#FFB070"}
+SELECTED = {"arm": "#8DB4EE", "pivot": ACCENT, "payload": ACCENT}
+CLICK_SLOP = 4   # pixels the pointer may move between press and release and still count as a click
 
 VIEWS = {name.title(): direction for name, direction in FACE_DIRECTIONS.items()}
 VIEWS["Isometric"] = np.array([1.0, 1.0, 1.0])
 OPENING_VIEW = np.array([0.43, 0.34, 0.84])   # mostly from the front
 
 START_HINT = "Choose an STL file to see the arm here."
-HINT = "Drag the orange sphere, or edit Payload X / Y / Z. Right-drag orbits, middle-drag pans, wheel zooms."
+HINT = ("Click a part to select it. Drag the orange payload to move it. "
+        "Right-drag orbits, middle-drag pans, wheel zooms.")
 ROLL_HINT = "The arm stays level and rolls around its own length.\n" + HINT
 
 TURN_KEYS = {
@@ -89,6 +95,7 @@ class MouseControls(vtkInteractorStyleTrackballCamera):
         super().__init__()
         self._view = view
         self._dragging = False
+        self._pressed_at = None
         for event, action in {
             "LeftButtonPressEvent": self._left_down,
             "LeftButtonReleaseEvent": self._left_up,
@@ -110,12 +117,21 @@ class MouseControls(vtkInteractorStyleTrackballCamera):
         return x, y
 
     def _left_down(self, *_: Any) -> None:
-        self._dragging = self._view.payload_under(*self._grab())
+        self._pressed_at = self._grab()
+        self._dragging = self._view.payload_under(*self._pressed_at)
+        if self._dragging:
+            self._view.picked.emit("payload")
 
     def _left_up(self, *_: Any) -> None:
         if self._dragging:
             self._dragging = False
             self._view.payload_dropped.emit()
+            return
+        # A click, not a drag, picks what is under the pointer, or nothing.
+        x, y = self.GetInteractor().GetEventPosition()
+        if self._pressed_at is not None and math.dist(self._pressed_at, (x, y)) <= CLICK_SLOP:
+            self._view.picked.emit(self._view.part_at(x, y))
+        self._pressed_at = None
 
     def _right_down(self, *_: Any) -> None:
         self._grab()
@@ -142,6 +158,8 @@ class MouseControls(vtkInteractorStyleTrackballCamera):
             self._view.orbit(-ORBIT_SPEED * across, ORBIT_SPEED * up)
         elif self.GetState() == VTKIS_PAN:
             self.Pan()
+        elif self.GetState() == VTKIS_NONE:
+            self._view.hover_at(*self.GetInteractor().GetEventPosition())
 
     def _wheel_forward(self, *_: Any) -> None:
         self._grab()
@@ -155,6 +173,7 @@ class MouseControls(vtkInteractorStyleTrackballCamera):
 class Viewport(QFrame):
     payload_moved = Signal(object)   # new payload place in arm axes, metres
     payload_dropped = Signal()
+    picked = Signal(object)          # "arm", "pivot", "payload", or None for empty space
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -170,7 +189,10 @@ class Viewport(QFrame):
         self._heatmap_mode = HeatmapMode.NORMAL_STRESS
         self._heatmap_scalar_bar = None
         self._heatmap_peak = None
+        self._heatmap_cap = None
         self._heatmap_visible = False
+        self._hover = None
+        self._selected = None
 
         self.plotter = QtInteractor(self)
         self.plotter.set_background(BACKGROUND)
@@ -272,6 +294,7 @@ class Viewport(QFrame):
         self._heatmap_visible = False
         for marker in self._markers:
             marker.SetVisibility(True)
+        self._paint_parts()
 
     def show_setup(self, inputs: Inputs, angle: float) -> None:
         """Place the arm and every marker for these inputs and this arm angle."""
@@ -326,6 +349,7 @@ class Viewport(QFrame):
             self.mesh, self.arm_actor, self.plotter, inputs, beam, angle_deg, mode)
         self._heatmap_scalar_bar = info["scalar_bar"]
         self._heatmap_peak = info["peak"]
+        self._heatmap_cap = info["scalar_range"][1] if info["capped"] else None
         self._update_peak_marker()
         self._update_heatmap_info()
         self._heatmap_info.setVisible(True)
@@ -340,8 +364,8 @@ class Viewport(QFrame):
         if self._heatmap_scalar_bar is not None:
             self.plotter.remove_scalar_bar(render=False)
             self._heatmap_scalar_bar = None
-        # Re-apply the original colour in case scalar visibility left it grey.
-        self.arm_actor.prop.color = ARM_COLOUR
+        # Re-apply the arm's colour in case scalar visibility left it grey.
+        self._paint_parts()
         self._heatmap_info.setVisible(False)
         self._peak_marker.SetVisibility(False)
         self._peak_label.SetVisibility(False)
@@ -359,7 +383,7 @@ class Viewport(QFrame):
         self._peak_label.SetVisibility(True)
         self._peak_label.put(room_place, (14 * self.devicePixelRatioF(), 0))
         self._peak_label.actor.SetInput(
-            f"{abs(self._heatmap_peak.value):.2e} Pa\nSF {self._heatmap_peak.safety_factor:.2f}")
+            f"{abs(self._heatmap_peak.value) / 1e6:.2f} MPa\nSF {self._heatmap_peak.safety_factor:.2f}")
 
     def _update_heatmap_info(self) -> None:
         """Refresh the overlay that names the peak stress vertex and safety factor."""
@@ -367,10 +391,13 @@ class Viewport(QFrame):
             return
         peak = self._heatmap_peak
         x, y, z = peak.location * 1000
+        low = "red is a low safety factor" if self._heatmap_mode == HeatmapMode.SAFETY_FACTOR else "blue is low stress"
         self._heatmap_info.setText(
-            f"Peak stress: {abs(peak.value):.3e} Pa\n"
-            f"at Y={y:.1f} mm along arm\n"
-            f"Min safety factor: {peak.safety_factor:.2f}"
+            f"Peak stress {abs(peak.value) / 1e6:.2f} MPa, {y:.1f} mm along the arm\n"
+            f"Lowest safety factor {peak.safety_factor:.2f}\n"
+            f"Beam-model estimate: {low}, not missing data"
+            + (f"\nFactors of {self._heatmap_cap:.0f} or more show at the top of the scale"
+               if self._heatmap_cap is not None else "")
         )
         self._place_overlays()
 
@@ -391,6 +418,70 @@ class Viewport(QFrame):
         pivot, spare = self._to_room(self._inputs.pivot_position), 0.2 * self.arm["arm_length"]
         depths = [*(self._to_room(c)[2] for c in self._box_points()), pivot[2]]
         return (np.array([*pivot[:2], max(depths) + spare]), np.array([*pivot[:2], min(depths) - spare]))
+
+    # -------------------- Picking parts --------------------
+
+    def part_at(self, x: int, y: int) -> str | None:
+        """Which part is drawn at this pixel: the payload, the pivot, the arm, or none."""
+        if self.arm is None:
+            return None
+        if self.payload_under(x, y):
+            return "payload"
+        pivot = self._to_room(self._inputs.pivot_position)
+        side = pivot + self._camera_axes()[:, 0] * 0.011 * self.arm["arm_length"]
+        spot, edge = (self.pixel(p) for p in (pivot, side))
+        if math.dist(spot, (x, y)) <= max(math.dist(spot, edge), 10 * self.devicePixelRatioF()):
+            return "pivot"
+        start, direction = self._sight_line(x, y)
+        turn, shift = self.pose[:3, :3], self.pose[:3, 3]
+        if ray_intersect_arm(self.arm, turn.T @ (start - shift), turn.T @ direction) is not None:
+            return "arm"
+        return None
+
+    def hover_at(self, x: int, y: int) -> None:
+        """Light up the part under the pointer and say what it is."""
+        part = self.part_at(x, y)
+        if part != self._hover:
+            self._hover = part
+            self._paint_parts()
+            self.draw()
+        if part is None:
+            QToolTip.hideText()
+        else:
+            QToolTip.showText(QCursor.pos(), self._describe(part), self.plotter)
+
+    def set_selected(self, part: str | None) -> None:
+        if part != self._selected:
+            self._selected = part
+            self._paint_parts()
+            if self.arm is not None:
+                self.draw()
+
+    def _describe(self, part: str) -> str:
+        inputs, arm = self._inputs, self.arm
+        if part == "arm":
+            body = f"{arm['arm_length'] * 1000:.1f} mm long · {inputs.material_name}"
+            title = "Arm member"
+        elif part == "pivot":
+            x, y, z = inputs.pivot_position * 1000
+            body = f"X {x:.1f}  Y {y:.1f}  Z {z:.1f} mm<br>Swings in {plane_label(inputs.swing_plane)}"
+            title = "Shoulder pivot"
+        else:
+            x, y, z = inputs.payload_on(arm) * 1000
+            body = f"{inputs.load_mass * 1000:.0f} g · X {x:.1f}  Y {y:.1f}  Z {z:.1f} mm<br>Drag to move it"
+            title = "Payload"
+        return f"<b>{title}</b><br>{body}<br><i>Click to edit its properties</i>"
+
+    def _paint_parts(self) -> None:
+        """Colour each part as plain, under the pointer, or selected."""
+        if self.arm_actor is None:
+            return
+        for part, actor, plain in (
+            ("arm", self.arm_actor, ARM_COLOUR),
+            ("pivot", self.pivot_dot, PIVOT_COLOUR),
+            ("payload", self.payload, PAYLOAD_COLOUR),
+        ):
+            actor.prop.color = SELECTED[part] if part == self._selected else HOVER[part] if part == self._hover else plain
 
     # -------------------- Dragging the payload --------------------
 
@@ -578,6 +669,10 @@ class Viewport(QFrame):
         kind = event.type()
         if kind == QEvent.Type.Resize:
             self._place_overlays()
+        elif kind == QEvent.Type.Leave and self._hover is not None:
+            self._hover = None
+            self._paint_parts()
+            self.draw()
         elif kind in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
             self.setProperty("active", kind == QEvent.Type.FocusIn)
             self.style().unpolish(self)

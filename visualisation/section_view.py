@@ -23,7 +23,11 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QSlider, QVBoxLayout, QWidget
 
 from simulation.engine import Beam, Inputs
 from simulation.geometry import Arm
-from visualisation.stress_heatmap import HeatmapMode, StressHeatmap, safety_display_range
+from visualisation.stress_heatmap import (
+    SAFETY_CMAP, SAFETY_TITLE, STRESS_CMAP, STRESS_TITLE, HeatmapMode, StressHeatmap, display_values,
+)
+
+BACKGROUND, TEXT, QUIET, LINE = "#20232A", "#E6E9EF", "#A0A7B4", "#383D48"   # the window's dark theme
 
 DEFAULT_GRID_SPACING = 0.0005  # metres
 
@@ -196,13 +200,14 @@ class SectionView(QWidget):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(4)
 
-        self.figure = Figure(figsize=(5.5, 4.5), tight_layout=True)
+        self.figure = Figure(figsize=(5.5, 4.5), tight_layout=True, facecolor=BACKGROUND)
         self.canvas = FigureCanvas(self.figure)
         layout.addWidget(self.canvas, 1)
 
         control = QHBoxLayout()
         control.setSpacing(8)
         control.addWidget(QLabel("Position along arm"))
+        self.setStyleSheet(f"background: {BACKGROUND};")
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(0, 1000)
         self.slider.setValue(int(self._y_fraction * 1000))
@@ -264,12 +269,7 @@ class SectionView(QWidget):
         ax = self._fresh_axes()
 
         if self._mode == HeatmapMode.NORMAL_STRESS:
-            values = snap.stress
-            cmap = "coolwarm"
-            cbar_label = "Normal stress (Pa)"
-            amax = max(np.nanmax(np.abs(values)), 1e-3)
-            vmin, vmax = -amax, amax
-            capped = False
+            values, cmap, cbar_label = snap.stress, STRESS_CMAP, STRESS_TITLE
         else:
             with np.errstate(divide="ignore", invalid="ignore"):
                 values = np.where(
@@ -277,52 +277,58 @@ class SectionView(QWidget):
                     self._inputs.material["yield"] / np.abs(snap.stress),
                     np.inf,
                 )
-            cmap = "viridis_r"
-            cbar_label = "Safety factor"
-            # The same capped scale as the 3D heatmap. Only what is drawn is clipped.
-            vmin, vmax = safety_display_range(values)
-            capped = bool((values > vmax).any())
-            values = np.clip(values, vmin, vmax)
+            cmap, cbar_label = SAFETY_CMAP, SAFETY_TITLE
+        # The same colours and scale as the 3D heatmap. Only what is drawn changes.
+        values, (vmin, vmax), capped = display_values(values, self._mode)
 
         tc = ax.tripcolor(
             snap.triangulation, values, cmap=cmap, shading="gouraud",
             vmin=vmin, vmax=vmax,
         )
-        ax.plot(snap.outline[:, 0], snap.outline[:, 1], "k-", linewidth=1.2)
-        ax.plot(*snap.centroid, "r+", markersize=10, markeredgewidth=2, label="centroid")
+        ax.plot(snap.outline[:, 0], snap.outline[:, 1], color=TEXT, linewidth=1.2)
+        ax.plot(*snap.centroid, "+", color=TEXT, markersize=10, markeredgewidth=2, label="centroid")
         if snap.neutral_axis is not None:
             ax.plot(
                 snap.neutral_axis[:, 0], snap.neutral_axis[:, 1],
-                "g--", linewidth=1.5, label="σ = 0",
+                "--", color=TEXT, linewidth=1.2, label="σ = 0 (neutral axis)",
             )
 
-        ax.set_title(f"Cross-section at Y = {snap.y * 1000:.1f} mm")
-        self.figure.colorbar(tc, ax=ax, label=cbar_label, extend="max" if capped else "neither")
-        ax.legend(loc="upper right", fontsize="small")
+        ax.set_title(f"Cross-section at Y = {snap.y * 1000:.1f} mm", color=TEXT)
+        bar = self.figure.colorbar(tc, ax=ax, extend="max" if capped else "neither")
+        bar.set_label(cbar_label, color=TEXT)
+        bar.ax.tick_params(colors=QUIET)
+        bar.outline.set_edgecolor(LINE)
+        ax.legend(loc="center right", bbox_to_anchor=(-0.3, 0.5), fontsize="small",
+                  facecolor=BACKGROUND, edgecolor=LINE, labelcolor=TEXT)
 
         max_mm = snap.max_point * 1000
         min_mm = snap.min_point * 1000
         self.info_label.setText(
-            f"Max stress: {snap.max_stress:.3e} Pa at X={max_mm[0]:.2f} Z={max_mm[1]:.2f} mm | "
-            f"Min stress: {snap.min_stress:.3e} Pa at X={min_mm[0]:.2f} Z={min_mm[1]:.2f} mm | "
-            f"Centroid X={snap.centroid[0] * 1000:.2f} Z={snap.centroid[1] * 1000:.2f} mm"
+            f"Tension peak {snap.max_stress / 1e6:.2f} MPa at X {max_mm[0]:.2f}, Z {max_mm[1]:.2f} mm · "
+            f"Compression peak {snap.min_stress / 1e6:.2f} MPa at X {min_mm[0]:.2f}, Z {min_mm[1]:.2f} mm · "
+            f"Centroid X {snap.centroid[0] * 1000:.2f}, Z {snap.centroid[1] * 1000:.2f} mm · "
+            + ("Blue is low stress, not missing data." if self._mode == HeatmapMode.NORMAL_STRESS
+               else "Red is a low safety factor, blue a high one.")
         )
 
         self.canvas.draw()
 
     def _clear(self, message: str) -> None:
         ax = self._fresh_axes()
-        ax.text(0.5, 0.5, message, transform=ax.transAxes, ha="center", va="center")
+        ax.text(0.5, 0.5, message, transform=ax.transAxes, ha="center", va="center", color=QUIET)
         self.canvas.draw()
         self.info_label.setText("")
 
     def _fresh_axes(self):
         """Return a new axes, removing any stale colorbars."""
         self.figure.clear()
-        ax = self.figure.add_subplot(111)
+        ax = self.figure.add_subplot(111, facecolor=BACKGROUND)
         ax.set_aspect("equal", adjustable="box")
-        ax.set_xlabel("X (m)")
-        ax.set_ylabel("Z (m)")
+        ax.set_xlabel("X (m)", color=QUIET)
+        ax.set_ylabel("Z (m)", color=QUIET)
+        ax.tick_params(colors=QUIET)
+        for spine in ax.spines.values():
+            spine.set_color(LINE)
         return ax
 
     def _slider_blocked(self) -> QSignalBlocker:
