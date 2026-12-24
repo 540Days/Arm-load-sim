@@ -287,9 +287,14 @@ def analyse_pose(arm: Arm, inputs: Inputs, angle_deg: float, beam: Beam | None =
     }
 
 
-def run_simulation(arm: Arm, inputs: Inputs) -> list[Pose]:
-    """Work out every 2 degrees from level to upright."""
-    beam = solve_beam(arm, inputs)
+def run_simulation(arm: Arm, inputs: Inputs, beam: Beam | None = None) -> list[Pose]:
+    """Work out every 2 degrees from level to upright.
+
+    A solved beam can be supplied so callers that also need the beam model do
+    not have to solve it twice.
+    """
+    if beam is None:
+        beam = solve_beam(arm, inputs)
     steps = round((inputs.END_ANGLE_DEG - inputs.START_ANGLE_DEG) / inputs.ANGLE_STEP_DEG)
     return [
         analyse_pose(arm, inputs, inputs.START_ANGLE_DEG + i * inputs.ANGLE_STEP_DEG, beam)

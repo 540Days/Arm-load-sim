@@ -24,9 +24,10 @@ from vtkmodules.vtkRenderingCore import VTKIS_PAN, VTKIS_ROTATE
 
 from gui.theme import AXIS_COLOURS
 from gui.view_cube import FACE_DIRECTIONS, ViewCube
-from simulation.engine import Inputs, payload_force
+from simulation.engine import Beam, Inputs, payload_force
 from simulation.geometry import PIVOT_AXIS, SWING_PLANES, Arm, arm_pose, ray_intersect_arm
 from visualisation.force_display import LONGEST, ForceDisplay, Label, draw_on_top
+from visualisation.stress_heatmap import HeatmapMode, StressHeatmap
 
 BACKGROUND = "#252525"
 ARM_COLOUR = "#B8C0CC"
@@ -165,6 +166,11 @@ class Viewport(QFrame):
         self.payload_place = np.zeros(3)   # in room axes
         self._inputs = None
         self._edges = False
+        self._heatmap = None
+        self._heatmap_mode = HeatmapMode.NORMAL_STRESS
+        self._heatmap_scalar_bar = None
+        self._heatmap_peak = None
+        self._heatmap_visible = False
 
         self.plotter = QtInteractor(self)
         self.plotter.set_background(BACKGROUND)
@@ -182,6 +188,21 @@ class Viewport(QFrame):
         self.hint = QLabel(START_HINT, self.plotter)
         self.hint.setObjectName("hint")
         self.hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+        self._heatmap_info = QLabel("", self.plotter)
+        self._heatmap_info.setObjectName("heatmapInfo")
+        self._heatmap_info.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._heatmap_info.setVisible(False)
+
+        self._peak_marker = self.plotter.add_mesh(
+            pv.Sphere(radius=1, theta_resolution=16, phi_resolution=16),
+            color="#FF3333", smooth_shading=True, ambient=0.4, diffuse=0.7,
+            pickable=False, reset_camera=False, render=False,
+        )
+        draw_on_top(self._peak_marker)
+        self._peak_label = Label(self.plotter, "", colour="#FF3333", size=12, centred=False)
+        self._peak_marker.SetVisibility(False)
+        self._peak_label.SetVisibility(False)
 
         self._build_markers()
 
@@ -238,12 +259,17 @@ class Viewport(QFrame):
         mesh = pv.PolyData.from_regular_faces(arm["vertices"], arm["faces"])
         if self.arm_actor is not None:
             self.plotter.remove_actor(self.arm_actor, reset_camera=False, render=False)
+        if self._heatmap_scalar_bar is not None:
+            self.plotter.remove_scalar_bar(render=False)
+            self._heatmap_scalar_bar = None
         self.arm_actor = self.plotter.add_mesh(
             mesh, color=ARM_COLOUR, show_edges=self._edges, smooth_shading=True, split_sharp_edges=True,
             ambient=0.25, diffuse=0.72, specular=0.05, specular_power=16,
             pickable=False, reset_camera=False, render=False,
         )
         self.arm, self.mesh = arm, mesh
+        self._heatmap = StressHeatmap(arm)
+        self._heatmap_visible = False
         for marker in self._markers:
             marker.SetVisibility(True)
 
@@ -278,6 +304,8 @@ class Viewport(QFrame):
             self.axis_labels[name].put(tip, (0, 13 * ratio if on_pivot_line else 0))
 
         self.hint.setText(ROLL_HINT if PIVOT_AXIS[inputs.swing_plane] == "Y" else HINT)
+        if self._heatmap_visible:
+            self._update_peak_marker()
         self._place_overlays()
         self._sync_cube()
         self.draw()
@@ -285,6 +313,66 @@ class Viewport(QFrame):
     def draw(self) -> None:
         self.plotter.renderer.ResetCameraClippingRange()
         self.plotter.render()
+
+    def show_heatmap(self, inputs: Inputs, beam: Beam, angle_deg: float, mode: HeatmapMode) -> None:
+        """Colour the arm by the chosen structural scalar and add a legend."""
+        if self.arm is None or self._heatmap is None or self.mesh is None:
+            return
+        self._heatmap_mode = mode
+        if self._heatmap_scalar_bar is not None:
+            self.plotter.remove_scalar_bar(render=False)
+            self._heatmap_scalar_bar = None
+        info = self._heatmap.apply_to_mesh(
+            self.mesh, self.arm_actor, self.plotter, inputs, beam, angle_deg, mode)
+        self._heatmap_scalar_bar = info["scalar_bar"]
+        self._heatmap_peak = info["peak"]
+        self._update_peak_marker()
+        self._update_heatmap_info()
+        self._heatmap_info.setVisible(True)
+        self._heatmap_visible = True
+        self.draw()
+
+    def hide_heatmap(self) -> None:
+        """Restore the arm to its default colour and remove the legend."""
+        if self.arm is None or self._heatmap is None or self.mesh is None or self.arm_actor is None:
+            return
+        StressHeatmap.remove_from_mesh(self.mesh, self.arm_actor, self._heatmap_scalar_bar)
+        if self._heatmap_scalar_bar is not None:
+            self.plotter.remove_scalar_bar(render=False)
+            self._heatmap_scalar_bar = None
+        # Re-apply the original colour in case scalar visibility left it grey.
+        self.arm_actor.prop.color = ARM_COLOUR
+        self._heatmap_info.setVisible(False)
+        self._peak_marker.SetVisibility(False)
+        self._peak_label.SetVisibility(False)
+        self._heatmap_visible = False
+        self.draw()
+
+    def _update_peak_marker(self) -> None:
+        """Place the red sphere and label at the current peak-stress vertex."""
+        if self._heatmap_peak is None or self.arm is None:
+            return
+        radius = max(self.arm["arm_length"] * 0.015, 0.002)
+        room_place = self._to_room(self._heatmap_peak.location)
+        self._peak_marker.user_matrix = placed(np.eye(3) * radius, room_place)
+        self._peak_marker.SetVisibility(True)
+        self._peak_label.SetVisibility(True)
+        self._peak_label.put(room_place, (14 * self.devicePixelRatioF(), 0))
+        self._peak_label.actor.SetInput(
+            f"{abs(self._heatmap_peak.value):.2e} Pa\nSF {self._heatmap_peak.safety_factor:.2f}")
+
+    def _update_heatmap_info(self) -> None:
+        """Refresh the overlay that names the peak stress vertex and safety factor."""
+        if self._heatmap_peak is None:
+            return
+        peak = self._heatmap_peak
+        x, y, z = peak.location * 1000
+        self._heatmap_info.setText(
+            f"Peak stress: {abs(peak.value):.3e} Pa\n"
+            f"at Y={y:.1f} mm along arm\n"
+            f"Min safety factor: {peak.safety_factor:.2f}"
+        )
+        self._place_overlays()
 
     def _to_room(self, place: ArrayLike) -> np.ndarray:
         return self.pose[:3, :3] @ np.asarray(place) + self.pose[:3, 3]
@@ -511,6 +599,9 @@ class Viewport(QFrame):
         self.hint.adjustSize()
         self.hint.move(14, self.plotter.height() - self.hint.height() - 12)
         self.hint.raise_()
+        self._heatmap_info.adjustSize()
+        self._heatmap_info.move(12, 12)
+        self._heatmap_info.raise_()
 
     def shut_down(self) -> None:
         """Close the 3D view before the window goes."""

@@ -96,6 +96,7 @@ class Section:
     # row[0] * (bending along X) + row[1] * (bending along Z) + row[2] * (pull).
     stress_points: np.ndarray
     point_slice: np.ndarray   # which slice each of those rows belongs to
+    centroids: np.ndarray     # m, (x, z) of the structural centroid of each slice
 
     def average(self, start: float = -math.inf, end: float = math.inf) -> Stiffness:
         """Average stiffness between two places along the arm, or of all of it if they miss the arm."""
@@ -197,6 +198,7 @@ def measure_section(vertices: np.ndarray, faces: np.ndarray) -> Section:
         softness=bend,
         stress_points=stress_points,
         point_slice=of,
+        centroids=np.column_stack([mid_x, mid_z]),
     )
 
 
@@ -252,6 +254,7 @@ def estimate_section(width: float, depth: float, length: float) -> Section:
         softness=np.tile(softness, (count, 1, 1)),
         stress_points=np.tile(corners, (count, 1)),
         point_slice=np.repeat(np.arange(count), len(corners)),
+        centroids=np.tile([0.0, back], (count, 1)),
     )
 
 

@@ -37,15 +37,16 @@ from gui.results_table import ResultsTable, VerdictBox
 from gui.torque_chart import TorqueChart
 from gui.viewport import VIEWS, Viewport
 from reports.report_generator import write_report
-from simulation.engine import LIMITATIONS, Inputs, assess, run_simulation
+from simulation.engine import LIMITATIONS, Inputs, assess, run_simulation, solve_beam
 from simulation.geometry import PIVOT_AXIS, SWING_PLANES, describe_arm, load_arm, plane_label
 from simulation.materials import MATERIALS
 from simulation.motor_specs import DEFAULT_MOTOR, MOTORS, Motor
+from visualisation.stress_heatmap import HeatmapMode, StressHeatmap
 
 log = logging.getLogger(__name__)
 
 # One finished run: the arm and inputs it used, and what came out.
-Run = namedtuple("Run", "arm inputs poses assessment settings")
+Run = namedtuple("Run", "arm inputs poses assessment settings beam")
 
 SWING_ENDS = ("0° level", "90° upright")
 ROLL_ENDS = ("0°", "90° rolled")
@@ -265,6 +266,18 @@ class MainWindow(QMainWindow):
         for checkbox in (self.edges_checkbox, self.cube_checkbox, self.projection_checkbox):
             checkbox.setProperty("compact", True)
             row.addWidget(checkbox)
+
+        self.heatmap_checkbox = QCheckBox("Show stress heatmap")
+        self.heatmap_checkbox.setProperty("compact", True)
+        self.heatmap_checkbox.toggled.connect(self.on_heatmap_toggled)
+        self.heatmap_mode = Menu()
+        self.heatmap_mode.addItem("Normal stress", HeatmapMode.NORMAL_STRESS)
+        self.heatmap_mode.addItem("Safety factor", HeatmapMode.SAFETY_FACTOR)
+        self.heatmap_mode.setEnabled(False)
+        self.heatmap_mode.currentIndexChanged.connect(self.on_heatmap_mode_changed)
+        row.addSpacing(12)
+        row.addWidget(self.heatmap_checkbox)
+        row.addWidget(self.heatmap_mode)
         layout.addLayout(row)
 
         self.model_angle = AngleBar()
@@ -433,10 +446,33 @@ class MainWindow(QMainWindow):
 
     def on_inputs_changed(self) -> None:
         """Redraw the arm, and mark the results if they no longer match."""
-        self.viewport.show_setup(self.read_inputs(), self.angle)
+        inputs = self.read_inputs()
+        self.viewport.show_setup(inputs, self.angle)
         stale = self.run is not None and not self.results_are_current()
+
         self.out_of_date.setVisible(stale)
+        self.heatmap_mode.setEnabled(self.heatmap_checkbox.isChecked() and self.run is not None and not stale)
+        if stale:
+            self.viewport.hide_heatmap()
+        elif self.run is not None and self.heatmap_checkbox.isChecked():
+            self.viewport.show_heatmap(
+                self.run.inputs, self.run.beam, self.angle, self.heatmap_mode.currentData())
         self.say(OUT_OF_DATE if stale else "Ready")
+
+    def on_heatmap_toggled(self, checked: bool) -> None:
+        """Show or hide the structural stress heatmap on the 3D view."""
+        self.heatmap_mode.setEnabled(checked and self.run is not None)
+        if checked and self.run is not None:
+            self.viewport.show_heatmap(
+                self.run.inputs, self.run.beam, self.angle, self.heatmap_mode.currentData())
+        else:
+            self.viewport.hide_heatmap()
+
+    def on_heatmap_mode_changed(self) -> None:
+        """Switch between normal-stress and safety-factor colouring."""
+        if self.heatmap_checkbox.isChecked() and self.run is not None:
+            self.viewport.show_heatmap(
+                self.run.inputs, self.run.beam, self.angle, self.heatmap_mode.currentData())
 
     def on_plane_changed(self) -> None:
         self._show_ends()
@@ -470,6 +506,9 @@ class MainWindow(QMainWindow):
         if self.run is not None:
             self.chart.show_angle(angle)
             self.table.light_up(self.run.assessment.row_for(angle))
+            if self.heatmap_checkbox.isChecked():
+                self.viewport.show_heatmap(
+                    self.run.inputs, self.run.beam, angle, self.heatmap_mode.currentData())
 
     # -------------------- 2. Inputs + run --------------------
 
@@ -482,7 +521,8 @@ class MainWindow(QMainWindow):
         try:
             start = time.perf_counter()
             inputs = self.read_inputs()
-            poses = run_simulation(self.arm, inputs)
+            beam = solve_beam(self.arm, inputs)
+            poses = run_simulation(self.arm, inputs, beam)
             assessment = assess(self.arm, inputs, poses)
             elapsed = time.perf_counter() - start
         except Exception as error:
@@ -491,8 +531,11 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Simulation Error", str(error))
             return
 
-        self.run = Run(self.arm, inputs, poses, assessment, self._settings())
+        self.run = Run(self.arm, inputs, poses, assessment, self._settings(), beam)
         self.show_results()
+        self.heatmap_mode.setEnabled(self.heatmap_checkbox.isChecked())
+        if self.heatmap_checkbox.isChecked():
+            self.viewport.show_heatmap(inputs, beam, self.angle, self.heatmap_mode.currentData())
         self._say_verdicts(f"Solved {len(poses)} poses in {elapsed:.2f} seconds. ")
 
     def _say_verdicts(self, start: str = "") -> None:
