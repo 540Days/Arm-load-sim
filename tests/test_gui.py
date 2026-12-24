@@ -244,11 +244,17 @@ def test_nothing_hides_behind_the_view_cube(window: MainWindow, plane: str) -> N
     for direction in (None, *VIEWS.values()):
         view.open_view() if direction is None else view.look_from(direction)
         wait_for_camera(window)
-        view.fit()
+        view.fit(whole_swing=True)
         for angle in (0, 30, 60, 90):
             window.set_angle(angle)
             places = [view._to_room(p) for p in (*view._box_points(), [0, 0, 0])] + [view.force.end]
             assert not any(view.cube.geometry().contains(spot(window, p)) for p in places), (plane, direction, angle)
+        for angle in (0, 30, 90):
+            window.set_angle(angle)
+            view.fit()   # the arm as it is now
+            places = [view._to_room(p) for p in (*view._box_points(), [0, 0, 0])] + [view.force.end]
+            assert not any(view.cube.geometry().contains(spot(window, p)) for p in places), ("fit", plane, angle)
+            assert all(view.plotter.rect().contains(spot(window, p)) for p in places), ("fit", plane, angle)
 
 
 def test_every_view_button_goes_to_its_own_view(window: MainWindow) -> None:
@@ -680,3 +686,118 @@ def test_the_summary_matches_the_verdicts(window: MainWindow) -> None:
     window.on_run()
     assert window.summary.text() == mw.summary_text(window.run.assessment)
     assert "torque capacity below 33°" in window.summary.text()
+
+
+# -------------------- Trackpad, standard views and framing --------------------
+
+from PySide6.QtGui import QNativeGestureEvent, QPointingDevice  # noqa: E402
+
+from gui.viewport import OPENING_VIEW, view_axes  # noqa: E402
+from visualisation.force_display import CHIP  # noqa: E402
+from visualisation.stress_heatmap import HeatmapMode  # noqa: E402
+
+
+def two_fingers(over: QWidget, dx: int, dy: int, phase: Qt.ScrollPhase = Qt.ScrollPhase.ScrollUpdate) -> None:
+    place = QPointF(400, 200)
+    event = QWheelEvent(place, over.mapToGlobal(place), QPoint(dx, dy), QPoint(dx * 2, dy * 2),
+                        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, phase, False)
+    QApplication.sendEvent(over, event)
+
+
+def gesture(over: QWidget, kind: Qt.NativeGestureType, value: float) -> None:
+    place = QPointF(400, 200)
+    event = QNativeGestureEvent(kind, QPointingDevice.primaryPointingDevice(), 2, place, place,
+                                over.mapToGlobal(place), value, QPointF(), 0)
+    QApplication.sendEvent(over, event)
+
+
+def test_two_fingers_pan_pinch_zooms_and_twist_orbits(window: MainWindow) -> None:
+    view, camera = window.viewport, window.viewport.plotter.camera
+    focus, direction, distance = np.array(camera.GetFocalPoint()), camera_direction(window), camera.GetDistance()
+    two_fingers(view.plotter, 30, -20)
+    moved = np.array(camera.GetFocalPoint()) - focus
+    assert np.linalg.norm(moved) > 0.005 and camera.GetDistance() == pytest.approx(distance)
+    assert camera_direction(window) == pytest.approx(direction), "panning doesn't turn the view"
+    right, up = view._camera_axes()[:, 0], view._camera_axes()[:, 1]
+    assert moved @ right < 0 and moved @ up > 0, "the picture follows the fingers: right and up"
+
+    focus = np.array(camera.GetFocalPoint())
+    two_fingers(view.plotter, 30, 0, Qt.ScrollPhase.ScrollMomentum)
+    assert np.array(camera.GetFocalPoint()) == pytest.approx(focus), "no coasting after the fingers lift"
+
+    gesture(view.plotter, Qt.NativeGestureType.ZoomNativeGesture, 0.2)
+    assert camera.GetDistance() < distance and camera_direction(window) == pytest.approx(direction)
+    gesture(view.plotter, Qt.NativeGestureType.RotateNativeGesture, 20)
+    assert np.linalg.norm(camera_direction(window) - direction) > 0.1
+    assert abs(view._camera_axes()[1, 0]) < 1e-9, "twisting orbits around the vertical, so the view stays level"
+
+
+@pytest.mark.parametrize("name", ["Front", "Back", "Left", "Right", "Top", "Bottom"])
+def test_standard_views_are_true_orthographic_projections(window: MainWindow, name: str) -> None:
+    view = window.viewport
+    QTest.mouseClick(window.view_buttons[name], LEFT)
+    wait_for_camera(window)
+    direction = VIEWS[name] / np.linalg.norm(VIEWS[name])
+    assert camera_direction(window) == pytest.approx(direction, abs=1e-12)
+    assert view.plotter.camera.GetParallelProjection() and window.projection_checkbox.isChecked()
+    # Points one behind the other along the line of sight land on the same pixel: no other face shows.
+    for corner in view._box_points():
+        near, far = view._to_room(corner), view._to_room(corner) - direction * 0.05
+        assert view.pixel(near) == pytest.approx(view.pixel(far), abs=1e-6)
+    assert window.arm["vertices"][0] == pytest.approx(window.viewport.mesh.points[0]), "the model isn't moved"
+
+
+def test_fit_centres_the_arm_and_fills_the_view(window: MainWindow) -> None:
+    view = window.viewport
+    for name in ("Front", "Right", "Top"):
+        view.look_from(VIEWS[name])
+        wait_for_camera(window)
+        # The arm and the force arrow, which is part of what is drawn and is framed with it.
+        places = [view._to_room(p) for p in view._box_points()] + [view.force.end]
+        spots = np.array([spot(window, p).toTuple() for p in places])
+        width, height = view.plotter.width(), view.plotter.height()
+        assert (spots >= 0).all() and (spots[:, 0] <= width).all() and (spots[:, 1] <= height).all(), name
+        filled = max(np.ptp(spots[:, 0]) / width, np.ptp(spots[:, 1]) / height)
+        assert filled > 0.4, (name, filled)
+
+
+def test_reset_goes_back_to_the_opening_perspective_view(window: MainWindow) -> None:
+    QTest.mouseClick(window.view_buttons["Right"], LEFT)
+    wait_for_camera(window)
+    QTest.mouseClick(window.view_buttons["Reset"], LEFT)
+    wait_for_camera(window)
+    assert not window.viewport.plotter.camera.GetParallelProjection() and not window.projection_checkbox.isChecked()
+    assert camera_direction(window) == pytest.approx(view_axes(OPENING_VIEW)[:, 2])
+
+
+def test_the_heatmap_is_red_at_the_highest_stress_and_blue_at_the_lowest(window: MainWindow) -> None:
+    put_pivot_on_the_arm(window)
+    window.on_run()
+    window.heatmap_checkbox.setChecked(True)
+    mapper, mesh = window.viewport.arm_actor.GetMapper(), window.viewport.mesh
+    lut, (low, high) = mapper.GetLookupTable(), mapper.GetScalarRange()
+    values = mesh.point_data[HeatmapMode.NORMAL_STRESS.value]
+    assert (low, high) == pytest.approx((0, values.max())), "the scale runs from 0 to the peak, in MPa"
+    assert values.max() == pytest.approx(abs(window.viewport._heatmap_peak.value) / 1e6)
+    top, bottom = (np.array(lut.map_value(v)[:3]) for v in (values.max(), 0))
+    assert top[0] > 0.8 and top[2] < 0.3, "highest stress is red"
+    assert bottom[2] > 0.8 and bottom[0] < 0.3, "lowest stress is blue"
+    assert window.viewport._heatmap_scalar_bar.GetLookupTable() is lut, "the legend is the same scale"
+    window.heatmap_checkbox.setChecked(False)
+
+
+def test_text_in_the_3d_view_is_light_on_dark(window: MainWindow) -> None:
+    view = window.viewport
+    labels = [view.pivot_label, *view.axis_labels.values(), view.force.label, view._peak_label]
+    for label in labels:
+        style = label.actor.GetTextProperty()
+        red, green, blue = style.GetColor()
+        assert 0.2126 * red + 0.7152 * green + 0.0722 * blue > 0.35, label.actor.GetInput()
+        assert style.GetBackgroundOpacity() > 0.5 and style.GetBackgroundColor() == pytest.approx(CHIP)
+    put_pivot_on_the_arm(window)
+    window.on_run()
+    window.heatmap_checkbox.setChecked(True)
+    bar = view._heatmap_scalar_bar
+    for style in (bar.GetTitleTextProperty(), bar.GetLabelTextProperty()):
+        assert min(style.GetColor()) > 0.8, "the legend is near white"
+    window.heatmap_checkbox.setChecked(False)

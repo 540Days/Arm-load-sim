@@ -15,7 +15,7 @@ import numpy as np
 import pyvista as pv
 from numpy.typing import ArrayLike
 from PySide6.QtCore import QEasingCurve, QEvent, QObject, Qt, QVariantAnimation, Signal
-from PySide6.QtGui import QCursor, QGuiApplication
+from PySide6.QtGui import QCursor, QGuiApplication, QWheelEvent
 from PySide6.QtWidgets import QFrame, QLabel, QToolTip, QVBoxLayout, QWidget
 from pyvistaqt import QtInteractor
 from scipy.spatial.transform import Rotation, Slerp
@@ -24,10 +24,11 @@ from vtkmodules.vtkRenderingCore import VTKIS_NONE, VTKIS_PAN, VTKIS_ROTATE
 
 from gui.theme import ACCENT, AXIS_COLOURS, WINDOW
 from gui.view_cube import FACE_DIRECTIONS, ViewCube
-from simulation.engine import Beam, Inputs, payload_force
+from simulation.engine import GRAVITY, Beam, Inputs, payload_force
 from simulation.geometry import PIVOT_AXIS, SWING_PLANES, Arm, arm_pose, plane_label, ray_intersect_arm
 from visualisation.force_display import LONGEST, ForceDisplay, Label, draw_on_top
 from visualisation.stress_heatmap import HeatmapMode, StressHeatmap
+from visualisation.units import grams, mpa, newtons, safety_text
 
 BACKGROUND = WINDOW
 ARM_COLOUR = "#B8C0CC"
@@ -43,8 +44,8 @@ VIEWS["Isometric"] = np.array([1.0, 1.0, 1.0])
 OPENING_VIEW = np.array([0.43, 0.34, 0.84])   # mostly from the front
 
 START_HINT = "Choose an STL file to see the arm here."
-HINT = ("Click a part to select it. Drag the orange payload to move it. "
-        "Right-drag orbits, middle-drag pans, wheel zooms.")
+HINT = ("Click a part to select it · drag the payload to move it · orbit: right-drag or twist · "
+        "pan: middle-drag or two fingers · zoom: wheel or pinch")
 ROLL_HINT = "The arm stays level and rolls around its own length.\n" + HINT
 
 TURN_KEYS = {
@@ -174,6 +175,7 @@ class Viewport(QFrame):
     payload_moved = Signal(object)   # new payload place in arm axes, metres
     payload_dropped = Signal()
     picked = Signal(object)          # "arm", "pivot", "payload", or None for empty space
+    projection_changed = Signal(bool)   # the view switched itself to or from orthographic
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -210,6 +212,7 @@ class Viewport(QFrame):
         self.hint = QLabel(START_HINT, self.plotter)
         self.hint.setObjectName("hint")
         self.hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.hint.setWordWrap(True)
 
         self._heatmap_info = QLabel("", self.plotter)
         self._heatmap_info.setObjectName("heatmapInfo")
@@ -222,7 +225,7 @@ class Viewport(QFrame):
             pickable=False, reset_camera=False, render=False,
         )
         draw_on_top(self._peak_marker)
-        self._peak_label = Label(self.plotter, "", colour="#FF3333", size=12, centred=False)
+        self._peak_label = Label(self.plotter, "", colour="#FF8A8A", size=12, centred=False)
         self._peak_marker.SetVisibility(False)
         self._peak_label.SetVisibility(False)
 
@@ -237,7 +240,7 @@ class Viewport(QFrame):
         self._goal = None
 
         self._set_camera(view_axes(OPENING_VIEW), np.zeros(3), 1.0)
-        self.plotter.camera.AddObserver("ModifiedEvent", lambda *_: self._sync_cube())
+        self.plotter.camera.AddObserver("ModifiedEvent", lambda *_: (self._sync_cube(), self._size_markers()))
         self._sync_cube()
         self._controls = MouseControls(self)
         self.plotter.iren.style = self._controls
@@ -252,7 +255,7 @@ class Viewport(QFrame):
         self._dashes = pv.line_segments_from_points(np.zeros((24, 3)))
         self.pivot_line = plotter.add_mesh(
             self._dashes, color="white", line_width=1.5 * ratio, lighting=False, **options)
-        self.pivot_label = Label(plotter, "Pivot line", size=13)
+        self.pivot_label = Label(plotter, " Pivot line ", size=13)
 
         self.axis_arrows, self.axis_labels = {}, {}
         for i, (name, colour) in enumerate(AXIS_COLOURS.items()):
@@ -312,7 +315,7 @@ class Viewport(QFrame):
         self.force.show(self.payload_place, turn @ payload_force(inputs, angle), length)
 
         pivot = self._to_room(inputs.pivot_position)
-        self.pivot_dot.user_matrix = placed(np.eye(3) * 0.011 * length, pivot)
+        self.pivot_dot.user_matrix = placed(np.eye(3) * self._marker(0.011, 0.0125), pivot)
         near, far = self._pivot_line_ends()
         self._dashes.points = near + np.linspace(0, 1, 24)[:, None] * (far - near)
         ratio = self.devicePixelRatioF()
@@ -376,14 +379,14 @@ class Viewport(QFrame):
         """Place the red sphere and label at the current peak-stress vertex."""
         if self._heatmap_peak is None or self.arm is None:
             return
-        radius = max(self.arm["arm_length"] * 0.015, 0.002)
+        radius = self._marker(0.015, 0.017)
         room_place = self._to_room(self._heatmap_peak.location)
         self._peak_marker.user_matrix = placed(np.eye(3) * radius, room_place)
         self._peak_marker.SetVisibility(True)
         self._peak_label.SetVisibility(True)
         self._peak_label.put(room_place, (14 * self.devicePixelRatioF(), 0))
         self._peak_label.actor.SetInput(
-            f"{abs(self._heatmap_peak.value) / 1e6:.2f} MPa\nSF {self._heatmap_peak.safety_factor:.2f}")
+            f" Peak {mpa(abs(self._heatmap_peak.value))} \n SF {safety_text(self._heatmap_peak.safety_factor)} ")
 
     def _update_heatmap_info(self) -> None:
         """Refresh the overlay that names the peak stress vertex and safety factor."""
@@ -393,8 +396,8 @@ class Viewport(QFrame):
         x, y, z = peak.location * 1000
         low = "red is a low safety factor" if self._heatmap_mode == HeatmapMode.SAFETY_FACTOR else "blue is low stress"
         self._heatmap_info.setText(
-            f"Peak stress {abs(peak.value) / 1e6:.2f} MPa, {y:.1f} mm along the arm\n"
-            f"Lowest safety factor {peak.safety_factor:.2f}\n"
+            f"Peak stress {mpa(abs(peak.value))}, {y:.1f} mm along the arm\n"
+            f"Lowest safety factor {safety_text(peak.safety_factor)}\n"
             f"Beam-model estimate: {low}, not missing data"
             + (f"\nFactors of {self._heatmap_cap:.0f} or more show at the top of the scale"
                if self._heatmap_cap is not None else "")
@@ -404,8 +407,31 @@ class Viewport(QFrame):
     def _to_room(self, place: ArrayLike) -> np.ndarray:
         return self.pose[:3, :3] @ np.asarray(place) + self.pose[:3, 3]
 
+    def _visible_height(self) -> float:
+        """How tall the picture is, in metres, at the focal point."""
+        camera = self.plotter.camera
+        if camera.GetParallelProjection():
+            return 2 * camera.GetParallelScale()
+        return 2 * camera.GetDistance() * math.tan(math.radians(camera.GetViewAngle() / 2))
+
+    def _marker(self, share_of_arm: float, share_of_view: float) -> float:
+        """A marker's radius: a share of the arm's length, but never more than a share of the picture,
+        so close up, as when looking along the arm, the markers don't hide its shape."""
+        return min(max(self.arm["arm_length"] * share_of_arm, 0.002), share_of_view * self._visible_height())
+
     def _payload_radius(self) -> float:
-        return max(self.arm["arm_length"] * 0.022, 0.0025)
+        return self._marker(0.022, 0.025)
+
+    def _size_markers(self) -> None:
+        """Resize the spheres when the camera moves in or out."""
+        if self.arm is None or self._inputs is None:
+            return
+        self.payload.user_matrix = placed(np.eye(3) * self._payload_radius(), self.payload_place)
+        pivot = self._to_room(self._inputs.pivot_position)
+        self.pivot_dot.user_matrix = placed(np.eye(3) * self._marker(0.011, 0.0125), pivot)
+        if self._heatmap_peak is not None:
+            place = self._to_room(self._heatmap_peak.location)
+            self._peak_marker.user_matrix = placed(np.eye(3) * self._marker(0.015, 0.017), place)
 
     def _box_points(self) -> np.ndarray:
         """Points along the four long edges of the box around the arm, in arm axes."""
@@ -468,7 +494,8 @@ class Viewport(QFrame):
             title = "Shoulder pivot"
         else:
             x, y, z = inputs.payload_on(arm) * 1000
-            body = f"{inputs.load_mass * 1000:.0f} g · X {x:.1f}  Y {y:.1f}  Z {z:.1f} mm<br>Drag to move it"
+            body = (f"{grams(inputs.load_mass)} · {newtons(inputs.load_mass * GRAVITY)}"
+                    f"<br>X {x:.1f}  Y {y:.1f}  Z {z:.1f} mm<br>Drag to move it")
             title = "Payload"
         return f"<b>{title}</b><br>{body}<br><i>Click to edit its properties</i>"
 
@@ -548,35 +575,48 @@ class Viewport(QFrame):
         self.stop_motion()
         camera = self.plotter.camera
         self._set_camera(view_axes(OPENING_VIEW), np.array(camera.GetFocalPoint()), camera.GetDistance())
-        self.fit()
+        self.fit(whole_swing=True)
 
-    def fit(self) -> None:
-        """Frame the arm's whole swing, so it never leaves the picture."""
-        if self.arm is None:
-            return
-        self.stop_motion()
-        length, box = self.arm["arm_length"], self._box_points()
-        inputs, points = self._inputs, list(self._pivot_line_ends())
+    def reset_camera(self) -> None:
+        """Back to the opening view, in perspective, with the whole swing in the picture."""
+        self.set_orthographic(False)
+        self.projection_changed.emit(False)
+        self.open_view()
+
+    def _frame_points(self, whole_swing: bool) -> np.ndarray:
+        """What a fit keeps in the picture: the arm as it is now, or every angle it swings through."""
+        length, box, inputs = self.arm["arm_length"], self._box_points(), self._inputs
+        if not whole_swing:
+            pivot = self._to_room(inputs.pivot_position)
+            return np.array([*(box @ self.pose[:3, :3].T + self.pose[:3, 3]), self.payload_place, self.force.end, pivot])
+        points = list(self._pivot_line_ends())
         for angle in range(0, 91, 5):
             pose = arm_pose(inputs.swing_plane, angle, inputs.pivot_position)
             payload = pose[:3, :3] @ inputs.payload_on(self.arm) + pose[:3, 3]
             points += [*(box @ pose[:3, :3].T + pose[:3, 3]), payload, payload - [0, LONGEST * length, 0]]
+        return np.array(points)
 
-        camera, axes = self.plotter.camera, self._camera_axes()
-        across, up, depth = (np.array(points) @ axes).T
+    def _framing(self, axes: np.ndarray, points: np.ndarray) -> tuple[np.ndarray, float, float]:
+        """Focus, distance and orthographic scale of the nearest camera along these axes that sees every point."""
+        camera = self.plotter.camera
+        across, up, depth = (points @ axes).T
         rise = math.tan(math.radians(camera.GetViewAngle() / 2))
         width, height = max(self.plotter.width(), 1), max(self.plotter.height(), 1)
         run = rise * width / height
+
+        left, top, bottom = self._free_shares(rise, run)
 
         def frame(right: float) -> tuple[list[float], float]:
             """The nearest camera whose four sides of view all clear every point."""
             sides = [
                 ((along + high * depth).max(), (low * depth - along).max(), high, low)
-                for along, high, low in ((across, right, run * 0.92), (up, rise * 0.88, rise * 0.88))
+                for along, high, low in ((across, right, left), (up, top, bottom))
             ]
             distance = max((top + bottom) / (high + low) for top, bottom, high, low in sides)
             return [(top - bottom + (low - high) * distance) / 2 for top, bottom, high, low in sides], distance
 
+        if camera.GetParallelProjection():
+            return self._flat_framing(axes, points, rise, run)
         middle, distance = frame(run * 0.92)
         if not self.cube.isHidden():
             # Keep left of the view cube if any point would end up behind it.
@@ -586,13 +626,71 @@ class Viewport(QFrame):
             if behind.any():
                 middle, distance = frame(max(edge, 0.3) * run)
         centre = (depth.max() + depth.min()) / 2
-        self._set_camera(axes, axes @ [*middle, centre], distance - centre)
-        camera.SetParallelScale((distance - centre) * rise)
+        return axes @ [*middle, centre], distance - centre, (distance - centre) * rise
+
+    def _flat_framing(
+        self, axes: np.ndarray, points: np.ndarray, rise: float, run: float,
+    ) -> tuple[np.ndarray, float, float]:
+        """The same as _framing, without perspective: how far away a point is doesn't change its size."""
+        across, up, depth = (points @ axes).T
+        width, height = max(self.plotter.width(), 1), max(self.plotter.height(), 1)
+
+        def frame(right: float) -> tuple[list[float], float]:
+            # Shares of the half height that are free on each side: right, left, top, bottom.
+            left, top, bottom = (share / rise for share in self._free_shares(rise, run))
+            spans = [(across, right / rise, left), (up, top, bottom)]
+            half = max((values.max() - values.min()) / (high + low) for values, high, low in spans)
+            return [(values.max() - half * high + values.min() + half * low) / 2 for values, high, low in spans], half
+
+        middle, half = frame(run * 0.92)
+        if not self.cube.isHidden():
+            edge, base = (1 - 2 * (self.cube.width() + 16) / size for size in (width, height))
+            behind = ((across - middle[0]) / half > edge * run / rise) & ((up - middle[1]) / half > base)
+            if behind.any():
+                middle, half = frame(max(edge, 0.3) * run)
+        centre = (depth.max() + depth.min()) / 2
+        # Far enough back to be in front of everything, so nothing is clipped.
+        distance = max(half / rise, depth.max() - centre + 0.2 * self.arm["arm_length"])
+        return axes @ [*middle, centre], distance, half
+
+    def _free_shares(self, rise: float, run: float) -> tuple[float, float, float]:
+        """How much of the view, left, top and bottom of its centre, isn't under an overlay.
+
+        A margin all round, the hint along the bottom, and with the heatmap on, its legend
+        on the left and its notes at the top. The view cube on the right is handled on its own.
+        """
+        width, height = max(self.plotter.width(), 1), max(self.plotter.height(), 1)
+        left, top, bottom = 0.04 * width, 0.06 * height, 0.06 * height + self.hint.height() + 8
+        if self._heatmap_visible:
+            left += 0.11 * width
+            top += self._heatmap_info.height() + 8
+        return tuple(max(1 - 2 * px / size, 0.2) * half for px, size, half in (
+            (left, width, run), (top, height, rise), (bottom, height, rise)))
+
+    def fit(self, whole_swing: bool = False) -> None:
+        """Centre the arm and fill the view with it, with a margin. With whole_swing, frame
+        every angle it swings through, so swinging it never takes it out of the picture."""
+        if self.arm is None:
+            return
+        self.stop_motion()
+        axes = self._camera_axes()
+        focus, distance, scale = self._framing(axes, self._frame_points(whole_swing))
+        self._set_camera(axes, focus, distance)
+        self.plotter.camera.SetParallelScale(scale)
         self.draw()
 
     def look_from(self, direction: ArrayLike) -> None:
-        """Turn the camera to look from this direction."""
-        self._move_to(view_axes(direction))
+        """Turn the camera to look from this direction, and frame the arm.
+
+        Straight along an axis is a standard engineering view, so it is drawn without
+        perspective: a true side view shows no other faces. Corners and edges keep the projection.
+        """
+        direction = np.asarray(direction, dtype=float)
+        if np.count_nonzero(np.round(direction, 9)) == 1:
+            if not self.plotter.camera.GetParallelProjection():
+                self.set_orthographic(True)
+                self.projection_changed.emit(True)
+        self._move_to(view_axes(direction), frame=True)
 
     def turn(self, kind: str, degrees: float) -> None:
         """Turn the camera sideways ("yaw") or up and down ("pitch")."""
@@ -615,7 +713,20 @@ class Viewport(QFrame):
             camera.Dolly(factor)
         self.draw()
 
-    def _move_to(self, axes: np.ndarray) -> None:
+    def pan(self, right: float, up: float) -> None:
+        """Slide the picture this many pixels right and up, as if dragging the arm."""
+        self.stop_motion()
+        camera = self.plotter.camera
+        if camera.GetParallelProjection():
+            size = 2 * camera.GetParallelScale()
+        else:
+            size = 2 * camera.GetDistance() * math.tan(math.radians(camera.GetViewAngle() / 2))
+        axes = self._camera_axes()
+        shift = (axes[:, 0] * -right + axes[:, 1] * -up) * size / max(self.plotter.height(), 1)
+        self._set_camera(axes, np.array(camera.GetFocalPoint()) + shift, camera.GetDistance())
+        self.draw()
+
+    def _move_to(self, axes: np.ndarray, frame: bool = False) -> None:
         if self.arm is None:
             return
         self._motion.stop()
@@ -623,6 +734,9 @@ class Viewport(QFrame):
         self._goal = axes
         self._path = Slerp([0, 1], Rotation.from_matrix(np.array([self._camera_axes(), axes])))
         self._focus, self._distance = np.array(camera.GetFocalPoint()), camera.GetDistance()
+        self._scale = camera.GetParallelScale()
+        # The framing for the new direction is worked out first, so the camera slides into it.
+        self._end = self._framing(axes, self._frame_points(False)) if frame else None
         if _less_motion():
             self._motion_step(1.0)
         else:
@@ -631,7 +745,13 @@ class Viewport(QFrame):
     def _motion_step(self, share: float) -> None:
         if self._goal is None:
             return
-        self._set_camera(self._path(share).as_matrix(), self._focus, self._distance)
+        focus, distance, scale = self._focus, self._distance, self._scale
+        if self._end is not None:
+            focus = focus + (self._end[0] - focus) * share
+            distance += (self._end[1] - distance) * share
+            scale += (self._end[2] - scale) * share
+        self._set_camera(self._path(share).as_matrix(), focus, distance)
+        self.plotter.camera.SetParallelScale(scale)
         self.draw()
         if share >= 1:
             self._goal = None
@@ -669,6 +789,23 @@ class Viewport(QFrame):
         kind = event.type()
         if kind == QEvent.Type.Resize:
             self._place_overlays()
+        elif kind == QEvent.Type.Wheel and _from_trackpad(event):
+            # Two fingers slide the picture, like scrolling a page. A mouse wheel still zooms.
+            if event.phase() != Qt.ScrollPhase.ScrollMomentum:
+                delta = event.pixelDelta() if not event.pixelDelta().isNull() else event.angleDelta() / 8
+                self.pan(delta.x(), delta.y())
+            return True
+        elif kind == QEvent.Type.NativeGesture:
+            gesture = event.gestureType()
+            if gesture == Qt.NativeGestureType.ZoomNativeGesture:
+                self.zoom(1 + event.value())
+            elif gesture == Qt.NativeGestureType.RotateNativeGesture:
+                self.orbit(-event.value(), 0)
+            elif gesture == Qt.NativeGestureType.SmartZoomNativeGesture:
+                self.fit()
+            else:
+                return super().eventFilter(watched, event)
+            return True
         elif kind == QEvent.Type.Leave and self._hover is not None:
             self._hover = None
             self._paint_parts()
@@ -691,6 +828,7 @@ class Viewport(QFrame):
     def _place_overlays(self) -> None:
         self.cube.move(max(12, self.plotter.width() - self.cube.width() - 12), 12)
         self.cube.raise_()
+        self.hint.setFixedWidth(max(self.plotter.width() - 28, 100))
         self.hint.adjustSize()
         self.hint.move(14, self.plotter.height() - self.hint.height() - 12)
         self.hint.raise_()
@@ -703,6 +841,18 @@ class Viewport(QFrame):
         self.stop_motion()
         self.plotter.removeEventFilter(self)
         self.plotter.close()
+
+
+def _from_trackpad(event: QWheelEvent) -> bool:
+    """True for two fingers on a trackpad, False for a mouse wheel.
+
+    macOS and Wayland give trackpad scrolls a phase (begin, update, end) and a mouse wheel none.
+    The device type isn't used: Qt can report the trackpad for a mouse that shares its pointer.
+    Pinching is a separate gesture, or Ctrl + wheel on Windows, and zooms.
+    """
+    if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+        return False
+    return event.phase() != Qt.ScrollPhase.NoScrollPhase
 
 
 def _less_motion() -> bool:

@@ -5,7 +5,11 @@ import pyvista as pv
 from numpy.typing import ArrayLike
 from vtkmodules.vtkRenderingCore import vtkCoordinate, vtkTextActor
 
+from visualisation.units import newtons
+
 ARROW_COLOUR = "#E63946"
+CHIP = (0.09, 0.10, 0.12)   # the dark chip behind labels in the 3D view, so they read over the light arm too
+TEXT = "#E6E9EF"
 LONGEST = 0.4          # longest arrow, as a share of the arm's length
 HALFWAY_FORCE = 3.0    # newtons that give half of the longest arrow
 
@@ -31,7 +35,7 @@ class Label:
     """Text pinned to a place in the scene. It keeps its size and is never hidden."""
 
     def __init__(
-        self, plotter: pv.BasePlotter, text: str = "", colour: str = "white",
+        self, plotter: pv.BasePlotter, text: str = "", colour: str = TEXT,
         size: int = 14, bold: bool = False, centred: bool = True,
     ) -> None:
         self.actor = vtkTextActor()
@@ -42,6 +46,9 @@ class Label:
         style.SetBold(bold)
         style.SetColor(pv.Color(colour).float_rgb)
         style.SetVerticalJustificationToCentered()
+        style.SetBackgroundColor(*CHIP)
+        style.SetBackgroundOpacity(0.72)
+        style.SetShadow(False)
         if centred:
             style.SetJustificationToCentered()
         self._place = vtkCoordinate()
@@ -102,4 +109,4 @@ class ForceDisplay:
         self.arrow.user_matrix = placed
         self.end = self.start + np.asarray(force) / size * length
         self.label.put(self.end, (self._gap, 0))
-        self.label.actor.SetInput(f"{size:.2f} N" if size < 100 else f"{size:.0f} N")
+        self.label.actor.SetInput(newtons(size))

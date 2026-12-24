@@ -78,6 +78,7 @@ from simulation.materials import MATERIALS
 from simulation.motor_specs import DEFAULT_MOTOR, MOTORS, Motor
 from visualisation.section_view import SectionView
 from visualisation.stress_heatmap import HeatmapMode
+from visualisation.units import gpa, grams, mm, mpa, newton_metres, newtons
 
 log = logging.getLogger(__name__)
 
@@ -328,10 +329,18 @@ class MainWindow(QMainWindow):
         row.setContentsMargins(8, 0, 8, 0)
         row.setSpacing(4)
         self.view_buttons = {}
-        for name in ("Fit", "Isometric", "Front", "Back", "Top", "Bottom", "Left", "Right"):
+        tips = {
+            "Fit": "Centre the arm and fill the view with it.",
+            "Reset": "Back to the opening view, in perspective, with the whole swing in the picture.",
+            "Isometric": "Look from a corner.",
+        }
+        for name in ("Fit", "Reset", "Isometric", "Front", "Back", "Top", "Bottom", "Left", "Right"):
             button = QPushButton(name)
+            button.setToolTip(tips.get(name, f"Orthographic {name.lower()} view, square to the room's axes."))
             if name == "Fit":
-                button.clicked.connect(self.viewport.fit)
+                button.clicked.connect(lambda: self.viewport.fit())
+            elif name == "Reset":
+                button.clicked.connect(self.viewport.reset_camera)
             else:
                 button.clicked.connect(lambda _=False, name=name: self.viewport.look_from(VIEWS[name]))
             button.setProperty("compact", True)
@@ -346,6 +355,7 @@ class MainWindow(QMainWindow):
         self.cube_checkbox.toggled.connect(self.viewport.cube.setVisible)
         self.projection_checkbox = QCheckBox("Orthographic")
         self.projection_checkbox.toggled.connect(self.viewport.set_orthographic)
+        self.viewport.projection_changed.connect(self._show_projection)
         for checkbox in (self.edges_checkbox, self.cube_checkbox, self.projection_checkbox):
             checkbox.setProperty("compact", True)
             row.addWidget(checkbox)
@@ -758,7 +768,7 @@ class MainWindow(QMainWindow):
         motor = self.motor()
         values = self.motor_values
         estimated = _note("read off VEX's graph") if motor.torque_from_graph else _note("printed by VEX")
-        values["Stall torque"].setText(f"{motor.stall_torque:.2f} N·m {estimated}")
+        values["Stall torque"].setText(f"{newton_metres(motor.stall_torque)} {estimated}")
         values["Top speed"].setText(f"{motor.top_speed:.0f} rpm")
         values["Full speed up to"].setText(
             f"{motor.full_speed_load * 100:.0f}% of stall torque {_note('read off VEX graph')}")
@@ -816,14 +826,14 @@ class MainWindow(QMainWindow):
         arm, values = self.arm, self.arm_values
         stiffness = arm["section"].average()
         values["File"].setText(arm["stl_path"].name)
-        values["Length (Y)"].setText(f"{arm['arm_length'] * 1000:.1f} mm")
-        values["Width (X)"].setText(f"{arm['width'] * 1000:.1f} mm")
-        values["Depth (Z)"].setText(f"{arm['depth'] * 1000:.1f} mm")
-        wall = f"{arm['section'].wall * 1000:.2f} mm"
+        values["Length (Y)"].setText(mm(arm["arm_length"]))
+        values["Width (X)"].setText(mm(arm["width"]))
+        values["Depth (Z)"].setText(mm(arm["depth"]))
+        wall = mm(arm["section"].wall, 2)
         values["Wall thickness"].setText(
             f"{wall} {_note('measured from the model')}" if arm["solid"]
             else f"{wall} {_note('assumed: the model is not one clean solid')}")
-        values["Mass"].setText(f"{arm['volume'] * material['density'] * 1000:.0f} g")
+        values["Mass"].setText(grams(arm["volume"] * material["density"]))
         rough = "" if arm["solid"] else f" {_note('estimated')}"
         values["Area"].setText(f"{stiffness.area * 1e6:.1f} mm²{rough}")
         values["I, bending along X"].setText(f"{stiffness.upright_I * 1e12:,.0f} mm⁴{rough}")
@@ -833,8 +843,8 @@ class MainWindow(QMainWindow):
         name = self.material_choice.currentText()
         material, values = MATERIALS[name], self.material_values
         values["Yield strength"].setText(_yield_text(material))
-        values["Young's modulus"].setText(f"{material['E'] / 1e9:g} GPa")
-        values["Shear modulus"].setText(f"{material['G'] / 1e9:g} GPa")
+        values["Young's modulus"].setText(gpa(material["E"]))
+        values["Shear modulus"].setText(gpa(material["G"]))
         values["Poisson's ratio"].setText(f"{material['nu']:g}")
         values["Density"].setText(f"{material['density']:,} kg/m³")
         self.tree.set_text("material", f"Material · {name}")
@@ -857,7 +867,7 @@ class MainWindow(QMainWindow):
         self._show_material()
         self._show_motor()
         self._show_contact(inputs)
-        self.payload_weight.setText(f"{inputs.load_mass * GRAVITY:.2f} N, straight down")
+        self.payload_weight.setText(f"{newtons(inputs.load_mass * GRAVITY)}, straight down")
         self.pivot_axis.setText(f"{PIVOT_AXIS[inputs.swing_plane]} axis, through the pivot")
 
         self.out_of_date.setVisible(stale)
@@ -904,10 +914,14 @@ class MainWindow(QMainWindow):
                 self.run.inputs, self.run.beam, self.angle, self.heatmap_mode.currentData())
         self._refresh_section()
 
+    def _show_projection(self, orthographic: bool) -> None:
+        with QSignalBlocker(self.projection_checkbox):
+            self.projection_checkbox.setChecked(orthographic)
+
     def on_plane_changed(self) -> None:
         self._show_ends()
         self.on_inputs_changed()
-        self.viewport.fit()
+        self.viewport.fit(whole_swing=True)
 
     def _show_ends(self) -> None:
         rolls = PIVOT_AXIS[self.plane_choice.currentData()] == "Y"
@@ -1052,7 +1066,7 @@ def _note(text: str) -> str:
 
 
 def _yield_text(material: dict) -> str:
-    text = f"{material['yield'] / 1e6:.0f} MPa"
+    text = mpa(material["yield"])
     return f"{text} {_note(material['yield_note'])}" if "yield_note" in material else text
 
 

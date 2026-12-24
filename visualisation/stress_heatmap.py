@@ -28,6 +28,7 @@ from matplotlib.colors import Colormap, LinearSegmentedColormap
 
 from simulation.engine import Beam, Inputs
 from simulation.geometry import Arm
+from visualisation.units import stress_digits
 
 # Pa, a floor used only to keep the colour scale readable when stress is zero
 MIN_STRESS_PLOT = 1e-3
@@ -286,8 +287,10 @@ class StressHeatmap:
             label_font_size=12,
             title_font_size=13,
             color="#E6E9EF",
-            fmt="%.1f",
+            fmt=f"%.{stress_digits(scalar_range[1]) if stress else 1}f",
             n_labels=5,
+            bold=False,
+            shadow=True,
             nan_annotation=bool(np.isnan(values).any()),
         )
 

@@ -92,3 +92,14 @@ def test_rough_estimates_are_labelled(tmp_path: Path) -> None:
     trimesh.Trimesh(whole.vertices, whole.faces[:-1], process=False).export(tmp_path / "gaps.stl")
     _, text = report_for(load_arm(tmp_path / "gaps.stl", units="m"), tmp_path)
     assert "isn't one clean solid" in text and "rough estimates" in text
+
+
+def test_numbers_show_in_engineering_units() -> None:
+    from visualisation.units import gpa, grams, mm, mpa, newton_metres, newtons
+
+    assert mpa(142_000_000) == "142 MPa" and mpa(3_327_936) == "3.3 MPa" and mpa(52_000) == "0.05 MPa"
+    assert gpa(70e9) == "70 GPa" and gpa(71.7e9) == "71.7 GPa"
+    assert mm(0.00042, 2) == "0.42 mm" and mm(0.4445) == "444.5 mm"
+    assert newtons(1200) == "1,200 N" and newtons(2.4525) == "2.45 N"
+    assert newton_metres(1.049) == "1.05 N·m"
+    assert grams(0.25) == "250 g" and grams(1.5) == "1.50 kg"

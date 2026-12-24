@@ -17,12 +17,14 @@ import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from matplotlib.path import Path as MplPath
+from matplotlib.ticker import FuncFormatter
 from matplotlib.tri import Triangulation
 from PySide6.QtCore import Qt, QSignalBlocker
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QSlider, QVBoxLayout, QWidget
 
 from simulation.engine import Beam, Inputs
 from simulation.geometry import Arm
+from visualisation.units import mpa
 from visualisation.stress_heatmap import (
     SAFETY_CMAP, SAFETY_TITLE, STRESS_CMAP, STRESS_TITLE, HeatmapMode, StressHeatmap, display_values,
 )
@@ -304,9 +306,9 @@ class SectionView(QWidget):
         max_mm = snap.max_point * 1000
         min_mm = snap.min_point * 1000
         self.info_label.setText(
-            f"Tension peak {snap.max_stress / 1e6:.2f} MPa at X {max_mm[0]:.2f}, Z {max_mm[1]:.2f} mm · "
-            f"Compression peak {snap.min_stress / 1e6:.2f} MPa at X {min_mm[0]:.2f}, Z {min_mm[1]:.2f} mm · "
-            f"Centroid X {snap.centroid[0] * 1000:.2f}, Z {snap.centroid[1] * 1000:.2f} mm · "
+            f"Tension peak {mpa(snap.max_stress)} at X {max_mm[0]:.1f}, Z {max_mm[1]:.1f} mm · "
+            f"Compression peak {mpa(snap.min_stress)} at X {min_mm[0]:.1f}, Z {min_mm[1]:.1f} mm · "
+            f"Centroid X {snap.centroid[0] * 1000:.1f}, Z {snap.centroid[1] * 1000:.1f} mm · "
             + ("Blue is low stress, not missing data." if self._mode == HeatmapMode.NORMAL_STRESS
                else "Red is a low safety factor, blue a high one.")
         )
@@ -324,8 +326,12 @@ class SectionView(QWidget):
         self.figure.clear()
         ax = self.figure.add_subplot(111, facecolor=BACKGROUND)
         ax.set_aspect("equal", adjustable="box")
-        ax.set_xlabel("X (m)", color=QUIET)
-        ax.set_ylabel("Z (m)", color=QUIET)
+        # The section is worked out in metres. The axes read in millimetres.
+        in_mm = FuncFormatter(lambda value, _: f"{value * 1000:g}")
+        ax.xaxis.set_major_formatter(in_mm)
+        ax.yaxis.set_major_formatter(in_mm)
+        ax.set_xlabel("X (mm)", color=QUIET)
+        ax.set_ylabel("Z (mm)", color=QUIET)
         ax.tick_params(colors=QUIET)
         for spine in ax.spines.values():
             spine.set_color(LINE)
