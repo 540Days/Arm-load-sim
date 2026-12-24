@@ -1,5 +1,6 @@
 """VEX motor figures, and what Pass, Warning, Stall and Fail mean."""
 
+import math
 import re
 from functools import lru_cache
 from typing import Any
@@ -7,7 +8,7 @@ from typing import Any
 import pytest
 
 from conftest import ARM_STL
-from simulation.engine import Assessment, Inputs, Pose, assess, run_simulation, safety_text
+from simulation.engine import COLUMNS, Assessment, Inputs, Pose, Row, assess, run_simulation, safety_text
 from simulation.geometry import Arm, load_arm
 from simulation.motor_specs import DEFAULT_MOTOR, MOTORS, Motor
 
@@ -108,10 +109,10 @@ def test_the_limiting_part_is_named(arm: Arm) -> None:
 
 def test_text_for_the_table_and_report(arm: Arm) -> None:
     rows = {round(r.angle): r.text() for r in judged(arm, load_mass=0.25).rows}
-    assert rows[0] == ("0°", "1.25", "119%", "stopped", "57", "Stall")
-    assert rows[33] == ("33°", "1.05", "100%", "", "67", "Limit")
-    assert rows[40] == ("40°", "0.96", "91%", "125", "73", "Warning")
-    assert rows[90] == ("90°", "0.00", "0%", "200", "over 100", "Pass")
+    assert rows[0] == ("0°", "1.25", "119%", "stopped", "3.4", "57", "Stall")
+    assert rows[33] == ("33°", "1.05", "100%", "", "2.9", "67", "Limit")
+    assert rows[40] == ("40°", "0.96", "91%", "125", "2.7", "73", "Warning")
+    assert rows[90] == ("90°", "0.00", "0%", "200", "0.1", "≥100", "Pass")
 
 
 def test_rounding_never_hides_which_side_of_a_limit_a_number_is_on(arm: Arm) -> None:
@@ -134,3 +135,23 @@ def test_rows_never_look_the_same_and_a_warning_never_shows_full_speed(arm: Arm)
             for row in result.rows:
                 assert row.motor != "Warning" or float(row.text()[3]) < motor.top_speed
     assert judged(arm, load_mass=30.0).motor.headline == "Stalls below 89.5°"
+
+
+def test_large_safety_factors_show_as_at_least_100() -> None:
+    assert [safety_text(f) for f in (99.4, 100, 100.0001, 5000, math.inf)] == ["99", "≥100", "≥100", "≥100", "≥100"]
+
+
+def test_table_numbers_are_the_same_sums_as_before(arm: Arm) -> None:
+    """Stall torque used is torque over stall torque; the yield safety factor is yield over peak stress."""
+    inputs = Inputs(load_mass=0.25)
+    result = judged(arm, load_mass=0.25)
+    for row in result.steps:
+        assert row.load == pytest.approx(row.torque / (DEFAULT_MOTOR.stall_torque * inputs.gear_ratio))
+        assert row.safety_factor == pytest.approx(inputs.material["yield"] / row.stress)
+        assert row.text()[4] == f"{row.stress / 1e6:.1f}"
+
+
+def test_peak_stress_is_shown_in_mpa() -> None:
+    row = Row(10, 0.5, 0.4, 200, 12_345_678, 15.6, 0.001, "Pass", "Pass")
+    assert row.text()[4] == "12.3"
+    assert dict(zip(COLUMNS, row.text()))["Peak stress (MPa)"] == "12.3"

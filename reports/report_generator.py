@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from simulation.engine import (
+    COLUMN_NOTES,
     COLUMNS,
     GRAVITY,
     LIMITATIONS,
@@ -20,7 +21,7 @@ from simulation.engine import (
 )
 from simulation.geometry import Arm, describe_arm, plane_label
 
-EXTRA_COLUMNS = ("Stress, MPa", "Sag at payload, mm")
+EXTRA_COLUMNS = ("Sag at payload, mm",)
 
 
 def _bullets(lines: Iterable[str]) -> str:
@@ -51,9 +52,9 @@ def write_report(path: str | Path, arm: Arm, inputs: Inputs, assessment: Assessm
 
     table = [
         "| " + " | ".join((*COLUMNS, *EXTRA_COLUMNS)) + " |",
-        "|---:|---:|---:|---:|---:|:---|---:|---:|",
+        "|---:|---:|---:|---:|---:|---:|:---|---:|",
         *(
-            "| " + " | ".join((*row.text(), f"{row.stress / 1e6:.1f}", f"{row.sag * 1000:.2f}")) + " |"
+            "| " + " | ".join((*row.text(), f"{row.sag * 1000:.2f}")) + " |"
             for row in assessment.rows
         ),
     ]
@@ -105,6 +106,10 @@ The cartridge's ratio is already inside these figures, so it isn't applied again
 {angles}
 
 {chr(10).join(table)}
+
+What the columns mean:
+
+{_bullets(f"**{name}:** {note}" for name, note in COLUMN_NOTES)}
 
 What each result means:
 

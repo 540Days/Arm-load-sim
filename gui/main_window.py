@@ -38,7 +38,15 @@ from gui.torque_chart import TorqueChart
 from gui.viewport import VIEWS, Viewport
 from reports.report_generator import write_report
 from simulation.engine import LIMITATIONS, Inputs, assess, run_simulation, solve_beam
-from simulation.geometry import PIVOT_AXIS, SWING_PLANES, describe_arm, load_arm, plane_label
+from simulation.geometry import (
+    PIVOT_AXIS,
+    SWING_PLANES,
+    closest_on_arm,
+    describe_arm,
+    load_arm,
+    plane_label,
+    touches_arm,
+)
 from simulation.materials import MATERIALS
 from simulation.motor_specs import DEFAULT_MOTOR, MOTORS, Motor
 from visualisation.stress_heatmap import HeatmapMode, StressHeatmap
@@ -51,6 +59,10 @@ Run = namedtuple("Run", "arm inputs poses assessment settings beam")
 SWING_ENDS = ("0° level", "90° upright")
 ROLL_ENDS = ("0°", "90° rolled")
 OUT_OF_DATE = "Inputs changed. Press Run to update."
+OFF_THE_ARM = (
+    "Invalid joint placement: Neither the pivot nor the payload point is touching the arm. "
+    "Move at least one joint onto the arm before running the simulation."
+)
 
 
 class Menu(QComboBox):
@@ -431,8 +443,9 @@ class MainWindow(QMainWindow):
         self.arm_info.setToolTip(arm["stl_path"].name)
         self.model_angle.setEnabled(True)
 
-        # The payload starts at the end of the arm.
-        self._set_payload([0, arm["arm_length"], 0])
+        # The payload starts on the metal at the end of the arm. The middle of the end can be
+        # in the open side of a C-channel, which isn't on the arm.
+        self._set_payload(closest_on_arm(arm, [0, arm["arm_length"], 0]))
         self.on_inputs_changed()
         self.viewport.open_view()
         self.say(f"Arm imported: {len(arm['faces']):,} triangles")
@@ -516,11 +529,15 @@ class MainWindow(QMainWindow):
         if self.arm is None:
             QMessageBox.warning(self, "No arm imported", "Please import an STL file before running the simulation.")
             return
+        inputs = self.read_inputs()
+        if not any(touches_arm(self.arm, place) for place in (inputs.pivot_position, inputs.payload_on(self.arm))):
+            self.say("Invalid joint placement.")
+            QMessageBox.critical(self, "Invalid joint placement", OFF_THE_ARM)
+            return
         self.say("Running simulation…")
         QApplication.processEvents()
         try:
             start = time.perf_counter()
-            inputs = self.read_inputs()
             beam = solve_beam(self.arm, inputs)
             poses = run_simulation(self.arm, inputs, beam)
             assessment = assess(self.arm, inputs, poses)

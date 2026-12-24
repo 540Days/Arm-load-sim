@@ -31,11 +31,31 @@ from simulation.geometry import Arm
 # Pa, a floor used only to keep the colour scale readable when stress is zero
 MIN_STRESS_PLOT = 1e-3
 
+# The safety-factor colour scale tops out at 10 times its lowest factor, or this if that is more
+SAFETY_DISPLAY_CAP = 50.0
+# ...and never starts above this, which the results table already shows as ≥100
+SAFE_ENOUGH = 100.0
+
 STRESS_CMAP = "coolwarm"      # signed normal stress: blue compression, red tension
 SAFETY_CMAP = "viridis_r"     # lower safety factor = warmer / more alarming
 
 STRESS_TITLE = "Normal stress (Pa)"
 SAFETY_TITLE = "Safety factor"
+
+
+def safety_display_range(values: np.ndarray) -> tuple[float, float]:
+    """Colour-scale range for safety factors, shared by the 3D heatmap and the section view.
+
+    Near-zero stress gives enormous or infinite safety factors that would collapse the
+    scale, so its top is capped to keep variation visible. Only the display is capped.
+    """
+    finite = values[np.isfinite(values)]
+    if not finite.size:
+        # No stress anywhere: everything shows at the safe top of the scale, not at 1.
+        return SAFE_ENOUGH, 10.0 * SAFE_ENOUGH
+    lo = min(float(np.nanmin(finite)), SAFE_ENOUGH)
+    hi = float(np.nanmax(finite))
+    return lo, min(hi, max(lo * 10.0, SAFETY_DISPLAY_CAP))
 
 
 class HeatmapMode(Enum):
@@ -226,13 +246,7 @@ class StressHeatmap:
         else:
             cmap = SAFETY_CMAP
             title = SAFETY_TITLE
-            finite = values[np.isfinite(values)]
-            lo = float(np.nanmin(finite)) if finite.size else 1.0
-            hi = float(np.nanmax(finite)) if finite.size else 1.0
-            # Near-zero stress vertices give enormous safety factors that collapse
-            # the colour scale.  Cap the top of the scale so variation stays visible.
-            hi = min(hi, max(lo * 10.0, 50.0))
-            scalar_range = (lo, hi)
+            scalar_range = safety_display_range(values)
 
         # Clamp safety-factor infinities to the display range so the mapper
         # receives finite values while the scalar bar still spans the useful band.

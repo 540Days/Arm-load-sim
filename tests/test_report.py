@@ -37,8 +37,8 @@ def test_every_row_equals_the_tables_own_text(arm: Arm, tmp_path: Path) -> None:
     for motor in (m for group in MOTORS.values() for m in group):
         result, text = report_for(arm, tmp_path, load_mass=0.25, motor=motor)
         headings, _, *rows = table_in(text)
-        assert tuple(headings[:6]) == COLUMNS
-        assert [tuple(row[:6]) for row in rows] == [row.text() for row in result.rows]
+        assert tuple(headings[:7]) == COLUMNS
+        assert [tuple(row[:7]) for row in rows] == [row.text() for row in result.rows]
         assert result.motor.headline in text and result.motor.detail in text
         assert result.metal.headline in text and result.metal.detail in text
         assert motor.label in text and motor.source in text
@@ -47,8 +47,9 @@ def test_every_row_equals_the_tables_own_text(arm: Arm, tmp_path: Path) -> None:
 def test_stress_and_sag_are_kept_for_every_angle(arm: Arm, tmp_path: Path) -> None:
     result, text = report_for(arm, tmp_path, load_mass=1.0)
     headings, _, *rows = table_in(text)
-    assert headings[6:] == ["Stress, MPa", "Sag at payload, mm"]
-    assert [row[6:] for row in rows] == [[f"{r.stress / 1e6:.1f}", f"{r.sag * 1000:.2f}"] for r in result.rows]
+    assert headings[4] == "Peak stress (MPa)" and headings[7:] == ["Sag at payload, mm"]
+    assert [row[4] for row in rows] == [f"{r.stress / 1e6:.1f}" for r in result.rows]
+    assert [row[7:] for row in rows] == [[f"{r.sag * 1000:.2f}"] for r in result.rows]
 
 
 def test_inputs_and_rules_are_printed(arm: Arm, tmp_path: Path) -> None:

@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui.theme import ACCENT, ROW, ROW_LINE, TEXT, icon_path, status_style
-from simulation.engine import COLUMNS, STATUS_RULES, Row, Verdict
+from simulation.engine import COLUMN_NOTES, COLUMNS, STATUS_RULES, Row, Verdict
 
 ROW_HEIGHT = 21
 SPACE = 9            # pixels either side of a cell's text
@@ -128,6 +128,7 @@ class ResultsTable(QTableWidget):
             item = QTableWidgetItem(heading)
             side = Qt.AlignmentFlag.AlignLeft if i == 0 else Qt.AlignmentFlag.AlignRight
             item.setTextAlignment(side | Qt.AlignmentFlag.AlignVCenter)
+            item.setToolTip(dict(COLUMN_NOTES).get(heading, ""))
             self.setHorizontalHeaderItem(i, item)
         self.horizontalHeaderItem(len(COLUMNS) - 1).setToolTip(RULES)
 

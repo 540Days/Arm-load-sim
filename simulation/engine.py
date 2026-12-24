@@ -30,8 +30,20 @@ Pose = dict[str, float]      # what analyse_pose returns
 Range = tuple[float, float]  # from one arm angle to another, in degrees
 
 COLUMNS = (
-    "Arm angle", "Torque needed, N·m", "Motor load, % of stall", "Motor speed, rpm",
-    "Metal safety factor", "Result",
+    "Arm angle", "Torque needed, N·m", "Stall torque used (%)", "Motor speed, rpm",
+    "Peak stress (MPa)", "Yield safety factor", "Result",
+)
+
+# What the less obvious columns mean, for the table's tooltips and the report.
+COLUMN_NOTES = (
+    ("Stall torque used (%)",
+     "The torque needed as a share of the motor's stall torque. Below 100% the motor can hold the arm, "
+     "at 100% it reaches its stall limit, and above 100% it can't. The motor already slows down past "
+     "VEX's slow-down point, well below 100%: see Motor speed."),
+    ("Peak stress (MPa)", "The highest stress anywhere in the arm at this angle."),
+    ("Yield safety factor",
+     "The metal's yield strength divided by the peak stress. Below 1 the metal passes its yield strength, "
+     "at 1 it just reaches it, and above 1 it stays below it. Shown as ≥100 when it is 100 or more."),
 )
 
 STATUS_RULES = (
@@ -336,7 +348,7 @@ class Row:
         digits = 0 if self.is_limit else digits_beside(percent, 100, 0)
         return (
             angle_text(self.angle), f"{self.torque:.2f}", f"{percent:.{digits}f}%", speed,
-            safety_text(self.safety_factor), self.result,
+            f"{self.stress / 1e6:.1f}", safety_text(self.safety_factor), self.result,
         )
 
 
@@ -389,8 +401,8 @@ def digits_beside(value: float, limit: float, usual: int) -> int:
 
 
 def safety_text(factor: float) -> str:
-    if factor > 100:
-        return "over 100"
+    if factor >= 100:
+        return "≥100"
     return f"{factor:.0f}" if factor >= 10 else f"{factor:.{digits_beside(factor, 1, 1)}f}"
 
 

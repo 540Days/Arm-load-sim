@@ -155,3 +155,63 @@ def test_surface_picking_still_works(arm: Arm) -> None:
     hit = geometry.ray_intersect_arm(arm, [0.0095, 0.2, 1.0], [0, 0, -1])
     assert hit is not None and abs(hit[2]) <= arm["depth"] / 2 + 1e-9
     assert geometry.ray_intersect_arm(arm, [1.0, 0.2, 1.0], [0, 0, -1]) is None
+
+
+# -------------------- Is a joint on the metal? --------------------
+
+# STLs store float32, so places on the model are good to about 0.1 µm.
+# A plain channel like the VEX arm once centred: web 25.4 mm along X with its back at Z = -7 mm,
+# lips 14 mm deep, metal 1.6 mm thick, 300 mm long.
+WEB, LIP, WALL, LONG = 0.0254, 0.014, 0.0016, 0.3
+BACK = -LIP / 2
+
+
+@pytest.fixture
+def plain_channel(save_stl: Callable) -> Arm:
+    return load_arm(save_stl(channel(WEB, LIP, WALL, LONG)), units="m")
+
+
+def test_a_point_on_or_in_the_metal_touches(plain_channel: Arm) -> None:
+    assert geometry.distance_to_arm(plain_channel, [0, 0.1, BACK]) == pytest.approx(0, abs=1e-9)
+    assert geometry.distance_to_arm(plain_channel, [0, 0.1, BACK + WALL / 2]) == 0   # inside the web
+    assert geometry.distance_to_arm(plain_channel, [WEB / 2 - WALL / 2, 0.2, 0]) == 0   # inside a lip
+
+
+def test_the_open_side_of_the_channel_is_off_the_arm(plain_channel: Arm) -> None:
+    """Inside the bounding box but not on the metal, like the middle of the end of the real arm."""
+    for place in ([0, 0, 0], [0, LONG, 0], [0, 0.15, 0.003]):
+        assert not geometry.touches_arm(plain_channel, place), place
+    assert geometry.distance_to_arm(plain_channel, [0, 0.15, 0]) == pytest.approx(-BACK - WALL, abs=1e-9)
+
+
+def test_contact_tolerance(plain_channel: Arm) -> None:
+    gap = geometry.CONTACT_TOLERANCE
+    assert gap == pytest.approx(0.001)
+    behind = lambda d: [0, 0.1, BACK - d]   # noqa: E731
+    assert geometry.distance_to_arm(plain_channel, behind(0.0007)) == pytest.approx(0.0007, abs=1e-9)
+    assert geometry.touches_arm(plain_channel, behind(gap * 0.99))
+    assert not geometry.touches_arm(plain_channel, behind(gap * 1.01))
+    assert geometry.touches_arm(plain_channel, behind(0.003), tolerance=0.0031)
+    assert not geometry.touches_arm(plain_channel, behind(0.003), tolerance=0.0029)
+
+
+def test_a_point_off_the_end_measures_to_the_end(plain_channel: Arm) -> None:
+    assert geometry.distance_to_arm(plain_channel, [0, LONG + 0.002, BACK + WALL / 2]) == pytest.approx(0.002, abs=1e-7)
+    assert geometry.closest_on_arm(plain_channel, [0, LONG + 0.002, BACK + WALL / 2]) == pytest.approx(
+        [0, LONG, BACK + WALL / 2], abs=1e-7)
+
+
+def test_a_model_that_is_not_one_solid_still_measures_to_its_surface(save_stl: Callable) -> None:
+    mesh = box(0.02, 0.01, 0.2)
+    mesh.faces = mesh.faces[:-1]   # one face missing, so it isn't a solid
+    open_box = load_arm(save_stl(mesh), units="m")
+    assert not open_box["solid"]
+    assert geometry.touches_arm(open_box, [0.01, 0.1, 0])
+    assert not geometry.touches_arm(open_box, [0.03, 0.1, 0])
+
+
+def test_the_real_arm_end_middle_is_off_the_metal(arm: Arm) -> None:
+    """Where the payload used to start: the middle of the tip is in the open side of the channel."""
+    assert geometry.distance_to_arm(arm, [0, arm["arm_length"], 0]) * MM == pytest.approx(5.41, abs=0.01)
+    on_metal = geometry.closest_on_arm(arm, [0, arm["arm_length"], 0])
+    assert geometry.touches_arm(arm, on_metal)

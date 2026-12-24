@@ -40,7 +40,7 @@ The first start after installing is slow, because macOS checks the new files. Af
 
 1. **Motor.** Pick 11 W with a 100, 200 or 600 rpm cartridge, or the 5.5 W motor.
 2. **Import arm.** Choose an STL. The app shows the size, the units it assumed and the metal's thickness, so check those first. The longest side is taken as the arm's length.
-3. **Mechanical Reference Points.** Choose the plane the arm swings in, then set the pivot and the payload. You can also drag the orange sphere.
+3. **Mechanical Reference Points.** Choose the plane the arm swings in, then set the pivot and the payload. You can also drag the orange sphere. At least one of the two must be on the metal, within 1 mm, or Run refuses. The payload starts on the metal at the tip.
 4. **Inputs + run.** Choose the material and the load, then press Run.
 5. **Results tab.** Read the two verdicts, then move the slider to follow one angle through the chart and the table.
 6. **Report.** Save the same results as a Markdown file.

@@ -419,3 +419,37 @@ def ray_intersect_arm(arm: Arm | None, origin: ArrayLike, direction: ArrayLike) 
     if distances[nearest] == np.inf:
         return None
     return origin + distances[nearest] * direction
+
+
+# -------------------- Is a joint on the metal? --------------------
+
+CONTACT_TOLERANCE = 0.001   # metres. A pivot or payload this close to the metal counts as on the arm
+
+# Any direction works for the inside test. A slanted one keeps the ray off the edges of a model's faces.
+_INSIDE_RAY = np.array([0.5773, 0.5774, 0.5775]) / np.linalg.norm([0.5773, 0.5774, 0.5775])
+
+
+def closest_on_arm(arm: Arm, point: ArrayLike) -> np.ndarray:
+    """The nearest place on the arm's surface to a point. Both are in arm axes, like Pivot and Payload."""
+    point = np.asarray(point, dtype=float)
+    triangles = arm["vertices"][arm["faces"]]
+    nearest = trimesh.triangles.closest_point(triangles, np.tile(point, (len(triangles), 1)))
+    return nearest[np.linalg.norm(nearest - point, axis=1).argmin()]
+
+
+def distance_to_arm(arm: Arm, point: ArrayLike) -> float:
+    """How far a point is from the arm's metal, in metres: 0 inside the metal, else to its surface.
+
+    This follows the real model, not its bounding box, so a point in the open side of a
+    C-channel is off the arm.
+    """
+    point = np.asarray(point, dtype=float)
+    if arm["solid"]:
+        crossings = np.isfinite(_ray_triangle_intersections(point, _INSIDE_RAY, arm["vertices"], arm["faces"]))
+        if crossings.sum() % 2:
+            return 0.0
+    return float(np.linalg.norm(closest_on_arm(arm, point) - point))
+
+
+def touches_arm(arm: Arm, point: ArrayLike, tolerance: float = CONTACT_TOLERANCE) -> bool:
+    return distance_to_arm(arm, point) <= tolerance

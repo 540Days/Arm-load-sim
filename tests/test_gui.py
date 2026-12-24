@@ -15,9 +15,10 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QWidget
 
 from app import create_app
 from conftest import ARM_STL, channel
-from gui.main_window import MainWindow
+from gui.main_window import OFF_THE_ARM, MainWindow
 from gui.view_cube import CORNERS, EDGES, FACE_DIRECTIONS, FACES
 from gui.viewport import VIEWS
+from simulation import geometry
 from simulation.engine import GRAVITY, payload_force
 from simulation.geometry import DOWN, SWING_PLANES, arm_to_room
 
@@ -328,11 +329,12 @@ def test_the_slider_swings_the_arm_and_points_at_the_results(window: MainWindow)
             bar.slider.setValue(angle)
             assert window.model_angle.slider.value() == window.results_angle.slider.value() == window.angle == angle
             swing = math.radians(angle)
-            tip = [0.4445 * math.cos(swing), 0.4445 * math.sin(swing), 0]
+            # The payload starts on the metal at the tip: the back of the channel, 5.41 mm below its middle.
+            tip = [0.4445 * math.cos(swing), 0.4445 * math.sin(swing), -0.00541]
             assert window.viewport.payload_place == pytest.approx(tip, abs=1e-6)
             step = window.run.assessment.step_at(angle)
             assert window.chart._dot.get_xydata()[0] == pytest.approx([angle, step.torque])
-            lit = window.table.item(window.table.lit, 5).text()
+            lit = window.table.item(window.table.lit, 6).text()
             assert lit == step.result, "the lit row says the same as the angle shown"
 
 
@@ -413,7 +415,7 @@ def test_a_stall_and_a_metal_failure_both_show(window: MainWindow) -> None:
     window.on_run()
     assert window.motor_box._headline.text().startswith("Stalls")
     assert window.metal_box._headline.text().startswith("Fails")
-    assert table_text(window)[0][5] == "Stall + Fail"
+    assert table_text(window)[0][6] == "Stall + Fail"
 
 
 # -------------------- Out of date --------------------
@@ -471,6 +473,44 @@ def test_run_needs_an_arm(window: MainWindow) -> None:
     assert window.messages == [("No arm imported", "Please import an STL file before running the simulation.")]
 
 
+def set_boxes(boxes: list, place: ArrayLike) -> None:
+    for box, value in zip(boxes, place):
+        box.setValue(float(value) * 1000)
+
+
+def test_a_new_arm_starts_with_the_payload_on_the_metal(window: MainWindow) -> None:
+    payload = [box.value() / 1000 for box in window.payload_boxes]
+    assert payload[1] == pytest.approx(window.arm["arm_length"], abs=1e-5)
+    assert geometry.touches_arm(window.arm, payload)
+
+
+@pytest.mark.parametrize("pivot_on, payload_on", [(True, True), (True, False), (False, True), (False, False)])
+def test_run_needs_the_pivot_or_the_payload_on_the_arm(window: MainWindow, pivot_on: bool, payload_on: bool) -> None:
+    arm, length = window.arm, window.arm["arm_length"]
+    # The middle of the channel is its open side: inside the bounding box but off the metal.
+    pivot_off, payload_off = [0, 0.02, 0], [0, length - 0.02, 0]
+    set_boxes(window.pivot_boxes, geometry.closest_on_arm(arm, pivot_off) if pivot_on else pivot_off)
+    set_boxes(window.payload_boxes, geometry.closest_on_arm(arm, payload_off) if payload_on else payload_off)
+    window.on_run()
+    if pivot_on or payload_on:
+        assert window.messages == [] and window.results_are_current()
+    else:
+        assert window.messages == [("Invalid joint placement", OFF_THE_ARM)]
+        assert window.run is None and window.statusBar().currentMessage() == "Invalid joint placement."
+        assert "Neither the pivot nor the payload point is touching the arm" in OFF_THE_ARM
+
+
+def test_columns_explain_themselves(window: MainWindow) -> None:
+    window.on_run()
+    tips = {window.table.horizontalHeaderItem(i).text(): window.table.horizontalHeaderItem(i).toolTip()
+            for i in range(window.table.columnCount())}
+    assert "Below 100%" in tips["Stall torque used (%)"] and "slows down" in tips["Stall torque used (%)"]
+    assert "Below 1" in tips["Yield safety factor"] and "≥100" in tips["Yield safety factor"]
+    assert tips["Peak stress (MPa)"]
+    stress = [float(window.table.item(r, 4).text()) for r in range(window.table.rowCount())]
+    assert stress == pytest.approx([row.stress / 1e6 for row in window.run.assessment.rows], abs=0.05)
+
+
 def test_the_report_matches_the_window(window: MainWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "report.md"
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(path), ""))
@@ -483,7 +523,7 @@ def test_the_report_matches_the_window(window: MainWindow, tmp_path: Path, monke
     window.load_box.setValue(250)
     QTest.mouseClick(window.report_button, LEFT)
     lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("|")]
-    assert [tuple(c.strip() for c in line.strip("|").split("|"))[:6] for line in lines[2:]] == table_text(window)
+    assert [tuple(c.strip() for c in line.strip("|").split("|"))[:7] for line in lines[2:]] == table_text(window)
 
 
 # -------------------- Keyboard --------------------

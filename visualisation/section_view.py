@@ -23,7 +23,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QSlider, QVBoxLayout, QWidget
 
 from simulation.engine import Beam, Inputs
 from simulation.geometry import Arm
-from visualisation.stress_heatmap import HeatmapMode, StressHeatmap
+from visualisation.stress_heatmap import HeatmapMode, StressHeatmap, safety_display_range
 
 DEFAULT_GRID_SPACING = 0.0005  # metres
 
@@ -66,9 +66,7 @@ class SectionInspector:
         stress = self.heatmap.section_stress(inputs, beam, angle_deg, y, points)
 
         triang = Triangulation(points[:, 0], points[:, 1])
-        centroids = points[triang.triangles].mean(axis=1)
-        mask = ~MplPath(self._outline).contains_points(centroids)
-        triang.set_mask(mask)
+        triang.set_mask(_leaves_outline(points[triang.triangles], self._outline))
 
         max_idx = int(np.argmax(stress))
         min_idx = int(np.argmin(stress))
@@ -226,9 +224,11 @@ class SectionView(QWidget):
             self.inspector = None
             self._clear("Import and run an arm to inspect a cross-section.")
             return
+        # Results from the last arm don't belong on this one.
         self.inspector = SectionInspector(arm)
-        self.slider.setValue(int(self._y_fraction * 1000))
-        self._update()
+        self.clear()
+        with self._slider_blocked():
+            self.slider.setValue(int(self._y_fraction * 1000))
 
     def update_state(
         self, inputs: Inputs | None, beam: Beam | None, angle_deg: float,
@@ -269,6 +269,7 @@ class SectionView(QWidget):
             cbar_label = "Normal stress (Pa)"
             amax = max(np.nanmax(np.abs(values)), 1e-3)
             vmin, vmax = -amax, amax
+            capped = False
         else:
             with np.errstate(divide="ignore", invalid="ignore"):
                 values = np.where(
@@ -278,9 +279,10 @@ class SectionView(QWidget):
                 )
             cmap = "viridis_r"
             cbar_label = "Safety factor"
-            finite = values[np.isfinite(values)]
-            vmin = float(np.nanmin(finite)) if finite.size else 1.0
-            vmax = float(np.nanmax(finite)) if finite.size else 1.0
+            # The same capped scale as the 3D heatmap. Only what is drawn is clipped.
+            vmin, vmax = safety_display_range(values)
+            capped = bool((values > vmax).any())
+            values = np.clip(values, vmin, vmax)
 
         tc = ax.tripcolor(
             snap.triangulation, values, cmap=cmap, shading="gouraud",
@@ -295,7 +297,7 @@ class SectionView(QWidget):
             )
 
         ax.set_title(f"Cross-section at Y = {snap.y * 1000:.1f} mm")
-        self.figure.colorbar(tc, ax=ax, label=cbar_label)
+        self.figure.colorbar(tc, ax=ax, label=cbar_label, extend="max" if capped else "neither")
         ax.legend(loc="upper right", fontsize="small")
 
         max_mm = snap.max_point * 1000
@@ -330,8 +332,31 @@ class SectionView(QWidget):
         """Keep the arm but remove stale result data from the view."""
         self._inputs = None
         self._beam = None
+        self._last_snapshot = None
         self._clear("Run the simulation to inspect a cross-section.")
 
     @property
     def arm(self) -> Arm | None:
         return self.inspector.arm if self.inspector else None
+
+
+def _leaves_outline(triangles: np.ndarray, outline: np.ndarray) -> np.ndarray:
+    """Which triangles reach outside the section, given as (n, 3, 2) corners inside it.
+
+    Checking only the middle of each triangle misses thin ones that cut across an inside
+    corner of the C-channel into its open side. A triangle with its corners inside stays
+    inside unless one of its edges crosses the outline.
+    """
+    middle_out = ~MplPath(outline).contains_points(triangles.mean(axis=1))
+
+    def turn(p: np.ndarray, q: np.ndarray, r: np.ndarray) -> np.ndarray:
+        """Sign of the turn p -> q -> r: which side of p-q the point r is on."""
+        return np.sign((q[..., 0] - p[..., 0]) * (r[..., 1] - p[..., 1])
+                       - (q[..., 1] - p[..., 1]) * (r[..., 0] - p[..., 0]))
+
+    # Triangle edges on the first two axes, outline edges on the last. Touching isn't crossing,
+    # so a triangle with a corner on the outline is kept.
+    p, q = triangles[:, :, None], np.roll(triangles, -1, axis=1)[:, :, None]
+    a, b = outline[:-1], outline[1:]
+    crosses = (turn(p, q, a) * turn(p, q, b) < 0) & (turn(a, b, p) * turn(a, b, q) < 0)
+    return middle_out | crosses.any(axis=(1, 2))
