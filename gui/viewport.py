@@ -34,6 +34,7 @@ BACKGROUND = WINDOW
 ARM_COLOUR = "#B8C0CC"
 PAYLOAD_COLOUR = "#FF8C32"
 PIVOT_COLOUR = "#FFFFFF"
+GRID_COLOUR = "#3A404C"
 # A part under the pointer, and the selected part. The arm keeps its heatmap colours either way.
 HOVER = {"arm": "#D6DEEA", "pivot": "#9CC6FF", "payload": "#FFB070"}
 SELECTED = {"arm": "#8DB4EE", "pivot": ACCENT, "payload": ACCENT}
@@ -45,7 +46,7 @@ OPENING_VIEW = np.array([0.43, 0.34, 0.84])   # mostly from the front
 
 START_HINT = "Choose an STL file to see the arm here."
 HINT = ("Click a part to select it · drag the payload to move it · orbit: right-drag or twist · "
-        "pan: middle-drag or two fingers · zoom: wheel or pinch")
+        "pan: middle-drag or two fingers · zoom: pinch, or scroll down to zoom in and up to zoom out")
 ROLL_HINT = "The arm stays level and rolls around its own length.\n" + HINT
 
 TURN_KEYS = {
@@ -56,6 +57,8 @@ TURN_KEYS = {
 }
 ORBIT_SPEED = 200.0   # degrees for a drag across the whole view, as in VTK
 ZOOM_KEYS = {Qt.Key.Key_Plus: 1.1, Qt.Key.Key_Equal: 1.1, Qt.Key.Key_Minus: 1 / 1.1}
+WHEEL_ZOOM = 1.21   # per notch of the wheel, the step VTK's own wheel used
+NOTCH = 120         # what Qt counts for one notch
 
 
 def view_axes(direction: ArrayLike) -> np.ndarray:
@@ -90,7 +93,7 @@ def placed(turn: np.ndarray, shift: ArrayLike) -> np.ndarray:
 
 
 class MouseControls(vtkInteractorStyleTrackballCamera):
-    """Left drag moves the payload, right drag orbits, middle drag pans, the wheel zooms."""
+    """Left drag moves the payload, right drag orbits, middle drag pans. The wheel is handled by the Viewport."""
 
     def __init__(self, view: "Viewport") -> None:
         super().__init__()
@@ -105,8 +108,6 @@ class MouseControls(vtkInteractorStyleTrackballCamera):
             "MiddleButtonPressEvent": self._middle_down,
             "MiddleButtonReleaseEvent": self._middle_up,
             "MouseMoveEvent": self._move,
-            "MouseWheelForwardEvent": self._wheel_forward,
-            "MouseWheelBackwardEvent": self._wheel_backward,
         }.items():
             self.AddObserver(event, action)
 
@@ -162,14 +163,6 @@ class MouseControls(vtkInteractorStyleTrackballCamera):
         elif self.GetState() == VTKIS_NONE:
             self._view.hover_at(*self.GetInteractor().GetEventPosition())
 
-    def _wheel_forward(self, *_: Any) -> None:
-        self._grab()
-        self.OnMouseWheelForward()
-
-    def _wheel_backward(self, *_: Any) -> None:
-        self._grab()
-        self.OnMouseWheelBackward()
-
 
 class Viewport(QFrame):
     payload_moved = Signal(object)   # new payload place in arm axes, metres
@@ -195,6 +188,8 @@ class Viewport(QFrame):
         self._heatmap_visible = False
         self._hover = None
         self._selected = None
+        self._guides = True      # the floor grid and the axis arrows
+        self._grid_key = None
 
         self.plotter = QtInteractor(self)
         self.plotter.set_background(BACKGROUND)
@@ -264,19 +259,21 @@ class Viewport(QFrame):
                 arrow, color=colour, smooth_shading=True, ambient=0.5, diffuse=0.6, **options)
             self.axis_labels[name] = Label(plotter, name, colour, size=14, bold=True)
 
+        # A floor grid under the whole swing, in round steps, to judge size and level by.
+        self._grid_lines = pv.line_segments_from_points(np.zeros((2, 3)))
+        self.grid = plotter.add_mesh(self._grid_lines, color=GRID_COLOUR, line_width=ratio, lighting=False, **options)
+
         self.pivot_dot = plotter.add_mesh(pv.Sphere(radius=1), color="white", lighting=False, **options)
         self.payload = plotter.add_mesh(
             pv.Sphere(radius=1, theta_resolution=32, phi_resolution=32), color=PAYLOAD_COLOUR,
             smooth_shading=True, ambient=0.35, diffuse=0.7, specular=0.08, specular_power=16, **options)
         self.force = ForceDisplay(plotter, ratio)
 
-        self._markers = [
-            self.pivot_line, self.pivot_label, *self.axis_arrows.values(), *self.axis_labels.values(),
-            self.pivot_dot, self.payload,
-        ]
+        self._markers = [self.pivot_line, self.pivot_label, self.pivot_dot, self.payload]
+        self._guide_actors = [self.grid, *self.axis_arrows.values(), *self.axis_labels.values()]
         for marker in (*self.axis_arrows.values(), self.pivot_dot, self.payload):
             draw_on_top(marker)
-        for marker in (*self._markers, self.force.arrow, self.force.label):
+        for marker in (*self._markers, *self._guide_actors, self.force.arrow, self.force.label):
             marker.SetVisibility(False)
 
     def show_arm(self, arm: Arm) -> None:
@@ -297,6 +294,9 @@ class Viewport(QFrame):
         self._heatmap_visible = False
         for marker in self._markers:
             marker.SetVisibility(True)
+        for guide in self._guide_actors:
+            guide.SetVisibility(self._guides)
+        self._grid_key = None
         self._paint_parts()
 
     def show_setup(self, inputs: Inputs, angle: float) -> None:
@@ -329,6 +329,7 @@ class Viewport(QFrame):
             on_pivot_line = name == PIVOT_AXIS[inputs.swing_plane]
             self.axis_labels[name].put(tip, (0, 13 * ratio if on_pivot_line else 0))
 
+        self._place_grid()
         self.hint.setText(ROLL_HINT if PIVOT_AXIS[inputs.swing_plane] == "Y" else HINT)
         if self._heatmap_visible:
             self._update_peak_marker()
@@ -432,6 +433,21 @@ class Viewport(QFrame):
         if self._heatmap_peak is not None:
             place = self._to_room(self._heatmap_peak.location)
             self._peak_marker.user_matrix = placed(np.eye(3) * self._marker(0.015, 0.017), place)
+
+    def _place_grid(self) -> None:
+        """Lay the floor grid just under everything the arm swings through, in round steps."""
+        points = self._frame_points(whole_swing=True)
+        step = _round_step(self.arm["arm_length"] / 5)
+        low, high = points.min(axis=0), points.max(axis=0)
+        xs, zs = (np.arange(math.floor(low[i] / step) - 1, math.ceil(high[i] / step) + 2) * step for i in (0, 2))
+        floor = low[1] - 0.02 * self.arm["arm_length"]
+        key = (xs[0], xs[-1], zs[0], zs[-1], floor, step)
+        if key == self._grid_key:
+            return
+        self._grid_key = key
+        ends = [((x, floor, zs[0]), (x, floor, zs[-1])) for x in xs]
+        ends += [((xs[0], floor, z), (xs[-1], floor, z)) for z in zs]
+        self._grid_lines.copy_from(pv.line_segments_from_points(np.array(ends, dtype=float).reshape(-1, 3)))
 
     def _box_points(self) -> np.ndarray:
         """Points along the four long edges of the box around the arm, in arm axes."""
@@ -604,9 +620,9 @@ class Viewport(QFrame):
         width, height = max(self.plotter.width(), 1), max(self.plotter.height(), 1)
         run = rise * width / height
 
-        left, top, bottom = self._free_shares(rise, run)
+        left, free_top, bottom = self._free_shares(rise, run)
 
-        def frame(right: float) -> tuple[list[float], float]:
+        def frame(right: float, top: float = free_top) -> tuple[list[float], float]:
             """The nearest camera whose four sides of view all clear every point."""
             sides = [
                 ((along + high * depth).max(), (low * depth - along).max(), high, low)
@@ -619,12 +635,17 @@ class Viewport(QFrame):
             return self._flat_framing(axes, points, rise, run)
         middle, distance = frame(run * 0.92)
         if not self.cube.isHidden():
-            # Keep left of the view cube if any point would end up behind it.
-            edge, base = (1 - 2 * (self.cube.width() + 16) / size for size in (width, height))
+            # If any point would end up behind the view cube, keep everything left of it or below it,
+            # whichever leaves the bigger picture. Only left of it, a long level arm was squeezed
+            # away from the right edge of the view.
+            edge, base = self._cube_edges(width, height)
             behind = ((across - middle[0]) / (distance - depth) > edge * run) & (
                 (up - middle[1]) / (distance - depth) > base * rise)
             if behind.any():
-                middle, distance = frame(max(edge, 0.3) * run)
+                options = [frame(max(edge, 0.3) * run)]
+                if (base - 0.2) * rise + bottom > 0:   # at least a tenth of the view is free under the cube
+                    options.append(frame(run * 0.92, min(base * rise, free_top)))
+                middle, distance = min(options, key=lambda framing: framing[1])
         centre = (depth.max() + depth.min()) / 2
         return axes @ [*middle, centre], distance - centre, (distance - centre) * rise
 
@@ -635,23 +656,31 @@ class Viewport(QFrame):
         across, up, depth = (points @ axes).T
         width, height = max(self.plotter.width(), 1), max(self.plotter.height(), 1)
 
-        def frame(right: float) -> tuple[list[float], float]:
-            # Shares of the half height that are free on each side: right, left, top, bottom.
-            left, top, bottom = (share / rise for share in self._free_shares(rise, run))
+        # Shares of the half height that are free on each side: left, top, bottom.
+        left, free_top, bottom = (share / rise for share in self._free_shares(rise, run))
+
+        def frame(right: float, top: float = free_top) -> tuple[list[float], float]:
             spans = [(across, right / rise, left), (up, top, bottom)]
             half = max((values.max() - values.min()) / (high + low) for values, high, low in spans)
             return [(values.max() - half * high + values.min() + half * low) / 2 for values, high, low in spans], half
 
         middle, half = frame(run * 0.92)
         if not self.cube.isHidden():
-            edge, base = (1 - 2 * (self.cube.width() + 16) / size for size in (width, height))
+            edge, base = self._cube_edges(width, height)
             behind = ((across - middle[0]) / half > edge * run / rise) & ((up - middle[1]) / half > base)
             if behind.any():
-                middle, half = frame(max(edge, 0.3) * run)
+                options = [frame(max(edge, 0.3) * run)]
+                if base - 0.2 + bottom > 0:
+                    options.append(frame(run * 0.92, min(base, free_top)))
+                middle, half = min(options, key=lambda framing: framing[1])
         centre = (depth.max() + depth.min()) / 2
         # Far enough back to be in front of everything, so nothing is clipped.
         distance = max(half / rise, depth.max() - centre + 0.2 * self.arm["arm_length"])
         return axes @ [*middle, centre], distance, half
+
+    def _cube_edges(self, width: int, height: int) -> tuple[float, float]:
+        """Where the view cube starts, as shares of the half width and half height from the centre."""
+        return tuple(1 - 2 * (self.cube.width() + 16) / size for size in (width, height))
 
     def _free_shares(self, rise: float, run: float) -> tuple[float, float, float]:
         """How much of the view, left, top and bottom of its centre, isn't under an overlay.
@@ -768,6 +797,15 @@ class Viewport(QFrame):
             self.arm_actor.prop.show_edges = on
             self.draw()
 
+    def show_guides(self, on: bool) -> None:
+        """Show or hide the floor grid and the axis arrows at the pivot."""
+        self._guides = on
+        if self.arm is None:
+            return
+        for guide in self._guide_actors:
+            guide.SetVisibility(on)
+        self.draw()
+
     def set_orthographic(self, on: bool) -> None:
         """Switch between the two kinds of view without a jump in size."""
         camera = self.plotter.camera
@@ -789,11 +827,14 @@ class Viewport(QFrame):
         kind = event.type()
         if kind == QEvent.Type.Resize:
             self._place_overlays()
-        elif kind == QEvent.Type.Wheel and _from_trackpad(event):
-            # Two fingers slide the picture, like scrolling a page. A mouse wheel still zooms.
-            if event.phase() != Qt.ScrollPhase.ScrollMomentum:
-                delta = event.pixelDelta() if not event.pixelDelta().isNull() else event.angleDelta() / 8
-                self.pan(delta.x(), delta.y())
+        elif kind == QEvent.Type.Wheel:
+            if _from_trackpad(event):
+                # Two fingers slide the picture, like scrolling a page.
+                if event.phase() != Qt.ScrollPhase.ScrollMomentum:
+                    delta = event.pixelDelta() if not event.pixelDelta().isNull() else event.angleDelta() / 8
+                    self.pan(delta.x(), delta.y())
+            else:
+                self.zoom(_wheel_zoom(event))
             return True
         elif kind == QEvent.Type.NativeGesture:
             gesture = event.gestureType()
@@ -853,6 +894,24 @@ def _from_trackpad(event: QWheelEvent) -> bool:
     if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
         return False
     return event.phase() != Qt.ScrollPhase.NoScrollPhase
+
+
+def _round_step(size: float) -> float:
+    """The nearest 1, 2 or 5 times a power of ten at or below this size."""
+    power = 10 ** math.floor(math.log10(size))
+    return max(step * power for step in (1, 2, 5) if step * power <= size)
+
+
+def _wheel_zoom(event: QWheelEvent) -> float:
+    """How much a turn of the mouse wheel zooms: scrolling up zooms out, scrolling down zooms in.
+
+    Ctrl + wheel is how Windows sends a trackpad pinch, so it keeps the pinch's own direction:
+    spreading the fingers zooms in.
+    """
+    notches = event.angleDelta().y() / NOTCH
+    if not event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+        notches = -notches
+    return WHEEL_ZOOM ** notches
 
 
 def _less_motion() -> bool:
