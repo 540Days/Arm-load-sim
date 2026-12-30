@@ -45,8 +45,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from gui.assembly_results import AssemblyResults, shoulder_verdict
+from gui.assembly_results import AssemblyResults, motor_check
 from gui.results_table import ResultsTable, VerdictBox, summary_text
+from gui.scrolling import reverse_vertical_scrolling
 from gui.theme import ATTENTION, QUIET, STATUS
 from gui.torque_chart import TorqueChart
 from gui.viewport import VIEWS, Viewport
@@ -74,6 +75,7 @@ from simulation.assembly import (
     REVOLUTE,
     SHOULDER,
     describe_axis,
+    posed,
     shoulder_axis,
     single_member,
 )
@@ -91,7 +93,7 @@ from simulation.geometry import (
     touches_arm,
 )
 from simulation.materials import MATERIALS
-from simulation.motor_specs import DEFAULT_MOTOR, MOTORS, Motor
+from simulation.motor_specs import DEFAULT_MOTOR, MOTORS, Motor, motor_called
 from simulation.validation import errors, validate
 from visualisation.section_view import SectionView
 from visualisation.stress_heatmap import HeatmapMode
@@ -233,6 +235,8 @@ class MainWindow(QMainWindow):
         self.assembly = None   # members, joints and loads. The first member, shoulder and payload follow the controls
         self.assembly_run = None
         self._checked = (None, [])   # the last checks, and the assembly they were for
+        self._editing = None         # the joint whose angle is being adjusted, if any
+        self._preview_angle = 0.0    # its angle while adjusting: drawn, never solved or saved
         self.angle = Inputs.START_ANGLE_DEG
         self.selected = "assembly"
         self._running = False
@@ -240,6 +244,7 @@ class MainWindow(QMainWindow):
         self._gaps = (np.inf, np.inf)   # how far the pivot and the payload are from the metal, in metres
 
         self._build_window()
+        self._scrolling = reverse_vertical_scrolling(self)   # panels only: the 3D view isn't a scroll area
         self.select("assembly")
         self._refresh_state()
         self.say("Ready")
@@ -309,11 +314,14 @@ class MainWindow(QMainWindow):
 
         self.heatmap_checkbox = QCheckBox("Stress heatmap")
         self.heatmap_checkbox.setProperty("compact", True)
-        self.heatmap_checkbox.setToolTip("Colour the arm by the stress of the last run, at the angle shown.")
+        self.heatmap_checkbox.setToolTip("Colour every member by its stress in the last run, at the angle shown, "
+                                         "on one scale.")
         self.heatmap_checkbox.toggled.connect(self.on_heatmap_toggled)
         self.heatmap_mode = Menu()
         self.heatmap_mode.setAccessibleName("Heatmap shows")
-        self.heatmap_mode.addItem("Stress", HeatmapMode.NORMAL_STRESS)
+        self.heatmap_mode.addItem("Stress size", HeatmapMode.NORMAL_STRESS)
+        self.heatmap_mode.setItemData(0, "Size of the normal stress, |σ|: tension and compression show the same.",
+                                      Qt.ItemDataRole.ToolTipRole)
         self.heatmap_mode.addItem("Safety factor", HeatmapMode.SAFETY_FACTOR)
         self.heatmap_mode.setEnabled(False)
         self.heatmap_mode.setFixedWidth(130)
@@ -618,7 +626,52 @@ class MainWindow(QMainWindow):
         self.joint_held = QCheckBox("Held still by a motor or brake")
         self.joint_held.setToolTip("A held revolute joint carries torque about its axis. Free, it carries none.")
         _add_row(form, "Held", self.joint_held)
+        self.joint_motor = self._choice(form, "Motor")
+        self.joint_motor.addItem("No rating", "")
+        for motor in (m for motors in MOTORS.values() for m in motors):
+            self.joint_motor.addItem(motor.label, motor.label)
+        self.joint_motor.setToolTip("The motor that holds this joint. With no rating, its torque is given but not checked.")
         page.addWidget(box)
+
+        # The angle is set only while adjusting, and only drawn until it is saved.
+        box, form = _section("Angle")
+        self.joint_values["Saved angle"] = self._info(form, "Saved angle")
+        self.angle_button = QPushButton("Adjust angle…")
+        self.angle_button.setToolTip("Turn the members beyond this joint. Nothing changes until you save.")
+        self.angle_button.clicked.connect(self.on_angle_edit)
+        form.addRow(self.angle_button)
+        self.angle_editor = QWidget()
+        editor = QVBoxLayout(self.angle_editor)
+        editor.setContentsMargins(0, 0, 0, 0)
+        self.angle_slider = QSlider(Qt.Orientation.Horizontal)
+        self.angle_slider.setRange(-180, 180)
+        self.angle_slider.setAccessibleName("Joint angle preview in degrees")
+        self.angle_number = self._number(QFormLayout(), "Preview angle", "°", low=-180, high=180)
+        self.angle_number.setDecimals(1)
+        row = QHBoxLayout()
+        row.addWidget(self.angle_slider, 1)
+        row.addWidget(self.angle_number)
+        editor.addLayout(row)
+        self.angle_note = QLabel()
+        self.angle_note.setProperty("quiet", True)
+        self.angle_note.setWordWrap(True)
+        editor.addWidget(self.angle_note)
+        buttons = QHBoxLayout()
+        self.angle_save = QPushButton("Save angle")
+        self.angle_cancel = QPushButton("Cancel")
+        buttons.addWidget(self.angle_save)
+        buttons.addWidget(self.angle_cancel)
+        editor.addLayout(buttons)
+        form.addRow(self.angle_editor)
+        self.angle_editor.hide()
+        self.joint_values["During a run"] = self._info(form, "During a run")
+        self.joint_values["During a run"].setText(
+            "Locked at the saved angle. Loads can't turn it; the results give the torque that holds it.")
+        page.addWidget(box)
+        self.angle_slider.valueChanged.connect(self.on_angle_preview)
+        self.angle_number.valueChanged.connect(self.on_angle_preview)
+        self.angle_save.clicked.connect(self.on_angle_save)
+        self.angle_cancel.clicked.connect(self.on_angle_cancel)
         box, form = _section("Position and axis")
         box.setToolTip("In the first member's axes, the same as the pivot and payload.")
         self.joint_position = [self._number(form, f"Position {axis}", " mm", low=-100000) for axis in "XYZ"]
@@ -635,7 +688,7 @@ class MainWindow(QMainWindow):
         page.addWidget(box)
 
         self.joint_name.editingFinished.connect(self.on_joint_edited)
-        for control in (self.joint_kind, *self.joint_sides):
+        for control in (self.joint_kind, self.joint_motor, *self.joint_sides):
             control.currentIndexChanged.connect(self.on_joint_edited)
         self.joint_held.toggled.connect(self.on_joint_edited)
         for number in (*self.joint_position, *self.joint_axis):
@@ -780,6 +833,8 @@ class MainWindow(QMainWindow):
         """Show this part's properties, and mark it in the tree and the 3D view."""
         if key not in self.tree.items:
             key = "assembly"
+        if self._editing and key != f"joint:{self._editing}":
+            self._end_angle_edit("Angle not saved: you left the joint.")
         self.selected = key
         self.tree.select(key)
         page, _, part = key.partition(":")
@@ -1001,7 +1056,7 @@ class MainWindow(QMainWindow):
             self.assembly = single_member(arm, ARM_GEOMETRY, (0, 0, 0), (0, arm["arm_length"], 0), Inputs.LOAD_MASS)
         else:
             self.assembly.geometries[ARM_GEOMETRY] = arm   # every member becomes an instance of the new model
-        self.viewport.show_assembly(self.assembly)
+        self._draw_assembly()
         self.arm_info.setText("\n".join([arm["stl_path"].name, *describe_arm(arm)]))
         self.arm_info.setToolTip(arm["stl_path"].name)
         self.model_angle.setEnabled(True)
@@ -1062,7 +1117,7 @@ class MainWindow(QMainWindow):
         """Redraw the arm, and mark the results if they no longer match."""
         inputs = self.read_inputs()
         self._sync_assembly(inputs)
-        self.viewport.show_setup(inputs, self.angle)
+        self._draw_assembly()
         stale = self.run is not None and not self.results_are_current()
         self._failed = False
 
@@ -1075,12 +1130,7 @@ class MainWindow(QMainWindow):
         self._show_assembly()
 
         self.out_of_date.setVisible(stale)
-        self.heatmap_mode.setEnabled(self.heatmap_checkbox.isChecked() and self.run is not None and not stale)
-        if stale:
-            self.viewport.hide_heatmap()
-        elif self.run is not None and self.heatmap_checkbox.isChecked():
-            self.viewport.show_heatmap(
-                self.run.inputs, self.run.beam, self.angle, self.heatmap_mode.currentData())
+        self._refresh_heatmap()
         self._refresh_section()
         self.say(OUT_OF_DATE if stale else "Ready")
         self._refresh_state()
@@ -1099,24 +1149,34 @@ class MainWindow(QMainWindow):
             else:
                 label.setText(f"<span style='color:{ATTENTION[1]}'>Off the arm, {gap * 1000:.1f} mm from the metal</span>")
 
+    def _refresh_heatmap(self) -> bool:
+        """Colour the members by the last run's stress when it is ticked and the run matches the settings.
+
+        One member: the arm's heatmap, as always. Several: every member from the assembly run, on
+        one scale. Anything else shows plain metal. Returns whether the heatmap is showing.
+        """
+        checked, mode = self.heatmap_checkbox.isChecked(), self.heatmap_mode.currentData()
+        if self.has_assembly():
+            showing = checked and self.assembly_results_are_current()
+            if showing:
+                self.viewport.show_assembly_heatmap(self.assembly_run.result, self.angle, mode)
+        else:
+            showing = checked and self.results_are_current()
+            if showing:
+                self.viewport.show_heatmap(self.run.inputs, self.run.beam, self.angle, mode)
+        if not showing and self.viewport.heatmap_shown:
+            self.viewport.hide_heatmap()
+        self.heatmap_mode.setEnabled(showing)
+        return showing
+
     def on_heatmap_toggled(self, checked: bool) -> None:
         """Show or hide the structural stress heatmap on the 3D view."""
-        current = self.results_are_current()
-        self.heatmap_mode.setEnabled(checked and self.run is not None and current)
-        if checked and self.run is not None and current:
-            self.viewport.show_heatmap(
-                self.run.inputs, self.run.beam, self.angle, self.heatmap_mode.currentData())
-        else:
-            self.viewport.hide_heatmap()
-            if checked:
-                self.say("The heatmap covers one-member runs only." if self.has_assembly()
-                         else "The heatmap shows once there are up-to-date results. Press Run.")
+        if not self._refresh_heatmap() and checked:
+            self.say("The heatmap shows once there are up-to-date results. Press Run.")
 
     def on_heatmap_mode_changed(self) -> None:
         """Switch between stress and safety-factor colouring."""
-        if self.heatmap_checkbox.isChecked() and self.results_are_current():
-            self.viewport.show_heatmap(
-                self.run.inputs, self.run.beam, self.angle, self.heatmap_mode.currentData())
+        self._refresh_heatmap()
         self._refresh_section()
 
     def _show_projection(self, orthographic: bool) -> None:
@@ -1156,12 +1216,10 @@ class MainWindow(QMainWindow):
         if self.arm is not None:
             self.viewport.show_setup(self.read_inputs(), angle)
         self._show_assembly_results()
+        self._refresh_heatmap()
         if self.run is not None:
             self.chart.show_angle(angle)
             self.table.light_up(self.run.assessment.row_for(angle))
-            if self.heatmap_checkbox.isChecked() and self.results_are_current():
-                self.viewport.show_heatmap(
-                    self.run.inputs, self.run.beam, angle, self.heatmap_mode.currentData())
             self._refresh_section()
 
     def _refresh_section(self) -> None:
@@ -1180,6 +1238,8 @@ class MainWindow(QMainWindow):
         if self.arm is None:
             QMessageBox.warning(self, "No arm imported", "Please import an STL file before running the simulation.")
             return
+        if self._editing:
+            self._end_angle_edit("Angle not saved. The run uses the saved angle.")
         if self.has_assembly():
             self._run_assembly()
             return
@@ -1212,9 +1272,7 @@ class MainWindow(QMainWindow):
         self._running = False
         self.run = Run(self.arm, inputs, poses, assessment, self._settings(), beam)
         self.show_results()
-        self.heatmap_mode.setEnabled(self.heatmap_checkbox.isChecked())
-        if self.heatmap_checkbox.isChecked():
-            self.viewport.show_heatmap(inputs, beam, self.angle, self.heatmap_mode.currentData())
+        self._refresh_heatmap()
         if self.results_tabs.currentWidget() is self.log_view:
             self.show_results_panel()
         self._refresh_section()
@@ -1255,6 +1313,8 @@ class MainWindow(QMainWindow):
 
     def on_assembly_changed(self) -> None:
         """A member or joint was added, removed or edited."""
+        if self._editing:
+            self._end_angle_edit("Angle not saved: the assembly changed.")
         members = [(f"member:{m.id}", f"{m.id} · {m.name}", m.visible)
                    for m in self.assembly.members if m.id != FIRST_MEMBER]
         joints = [(f"joint:{j.id}", f"{j.id} · {j.name or 'Joint'} · {_joint_kind(j)}")
@@ -1266,7 +1326,7 @@ class MainWindow(QMainWindow):
             self.payload_member.addItems([m.id for m in self.assembly.members])
             self.payload_member.setCurrentText(self.assembly.load(PAYLOAD).member)
         self.payload_member.setEnabled(len(self.assembly.members) > 1)
-        self.viewport.show_assembly(self.assembly)
+        self._draw_assembly()
         self.on_inputs_changed()
         if self.selected not in self.tree.items:
             self.select("assembly")
@@ -1306,6 +1366,8 @@ class MainWindow(QMainWindow):
 
     def on_remove_member(self) -> None:
         member_id = self.selected.partition(":")[2]
+        if self.assembly.load(PAYLOAD).member == member_id:
+            self.carry_payload_on(FIRST_MEMBER)
         self.assembly.remove_member(member_id)
         self.log(f"Removed {member_id}, with its joints and loads.")
         self.on_assembly_changed()
@@ -1319,15 +1381,16 @@ class MainWindow(QMainWindow):
     def on_member_shown(self, key: str, shown: bool) -> None:
         member_id = FIRST_MEMBER if key == "arm" else key.partition(":")[2]
         self.assembly.update(self.assembly.member(member_id), visible=shown)
-        self.viewport.show_assembly(self.assembly)
+        self._draw_assembly()
 
     def on_payload_member_changed(self) -> None:
-        """A new carrier takes the payload to the metal at its far end."""
-        member = self.assembly.member(self.payload_member.currentText())
-        self.assembly.update(self.assembly.load(PAYLOAD), member=member.id)
-        tip = member.to_assembly(closest_on_arm(self.arm, [0, self.arm["arm_length"], 0]))
-        self._set_payload(tip)
+        self.carry_payload_on(self.payload_member.currentText())
         self.on_inputs_changed()
+
+    def carry_payload_on(self, member_id: str) -> None:
+        """A new carrier takes the payload to the metal at its far end. Its place is in the carrier's axes."""
+        self.assembly.update(self.assembly.load(PAYLOAD), member=member_id)
+        self._set_payload(closest_on_arm(self.arm, [0, self.arm["arm_length"], 0]))
 
     def _show_member(self, member_id: str) -> None:
         member, arm = self.assembly.member(member_id), self.arm
@@ -1362,8 +1425,8 @@ class MainWindow(QMainWindow):
 
     def _show_joint(self, joint_id: str) -> None:
         joint = self.assembly.joint(joint_id)
-        controls = (self.joint_name, self.joint_kind, *self.joint_sides, self.joint_held, *self.joint_position,
-                    *self.joint_axis)
+        controls = (self.joint_name, self.joint_kind, *self.joint_sides, self.joint_held, self.joint_motor,
+                    *self.joint_position, *self.joint_axis)
         blockers = [QSignalBlocker(control) for control in controls]
         self.joint_values["ID"].setText(joint.id)
         self.joint_name.setText(joint.name)
@@ -1375,6 +1438,13 @@ class MainWindow(QMainWindow):
         revolute = joint.kind == REVOLUTE
         self.joint_held.setChecked(joint.held)
         self.joint_held.setEnabled(revolute)
+        held = revolute and joint.held
+        self.joint_motor.setCurrentIndex(max(self.joint_motor.findData(joint.motor), 0))
+        self.joint_motor.setEnabled(held)
+        self.joint_values["Saved angle"].setText(
+            f"{joint.angle:g}° {_note('from where it was built')}" if held
+            else _note("only a held revolute joint has an angle to set"))
+        self.angle_button.setEnabled(held and not self._editing)
         for box, value in zip(self.joint_position, joint.position):
             box.setValue(value * 1000)
         for box, value in zip(self.joint_axis, joint.axis):
@@ -1394,9 +1464,60 @@ class MainWindow(QMainWindow):
         self.assembly.update(
             joint, name=self.joint_name.text().strip(), kind=self.joint_kind.currentData(),
             member_a=self.joint_sides[0].currentText(), member_b=self.joint_sides[1].currentText(),
-            held=self.joint_held.isChecked(), position=[box.value() / 1000 for box in self.joint_position],
+            held=self.joint_held.isChecked(), motor=self.joint_motor.currentData() or "",
+            position=[box.value() / 1000 for box in self.joint_position],
             axis=[box.value() for box in self.joint_axis])
         self.on_assembly_changed()
+
+    # Adjusting a held joint's angle: a preview until saved, and never a freedom in the solver.
+
+    def on_angle_edit(self) -> None:
+        joint = self.assembly.joint(self.selected.partition(":")[2])
+        self._editing, self._preview_angle = joint.id, joint.angle
+        for control in (self.angle_slider, self.angle_number):
+            with QSignalBlocker(control):
+                control.setValue(round(joint.angle) if control is self.angle_slider else joint.angle)
+        self.angle_note.setText(f"Preview. The members beyond {joint.id} follow; results and the saved "
+                                f"angle ({joint.angle:g}°) don't change until you save.")
+        self.angle_editor.show()
+        self.angle_button.setEnabled(False)
+        self.say(f"Adjusting {joint.id}. Save to keep the new angle.")
+
+    def on_angle_preview(self, value: float) -> None:
+        if not self._editing:
+            return
+        for control in (self.angle_slider, self.angle_number):
+            with QSignalBlocker(control):
+                control.setValue(round(value) if control is self.angle_slider else value)
+        self._preview_angle = float(value)
+        self._draw_assembly()
+        self.say(f"Preview: {self._editing} at {value:g}°, not saved.")
+
+    def on_angle_save(self) -> None:
+        joint_id, angle = self._editing, self._preview_angle
+        self._end_angle_edit(f"Saved: {joint_id} at {angle:g}°.")
+        self.assembly.update(self.assembly.joint(joint_id), angle=angle)
+        self.log(f"Set {joint_id} to {angle:g}°.")
+        self.on_assembly_changed()
+
+    def on_angle_cancel(self) -> None:
+        self._end_angle_edit("Angle not saved.")
+
+    def _end_angle_edit(self, message: str) -> None:
+        self._editing = None
+        self.angle_editor.hide()
+        self.angle_button.setEnabled(True)
+        self._draw_assembly()
+        self.say(message)
+
+    def _draw_assembly(self) -> None:
+        """Draw the assembly posed at its saved angles, or at the preview angle while adjusting."""
+        if self.assembly is None:
+            return
+        preview = {self._editing: self._preview_angle} if self._editing else None
+        if self.arm is not None:
+            self.viewport.show_assembly(posed(self.assembly, preview))
+            self.viewport.show_setup(self.read_inputs(), self.angle)
 
     def _connections(self, member_id: str) -> tuple[str, str]:
         """A member's joints and loads, in words."""
@@ -1458,13 +1579,13 @@ class MainWindow(QMainWindow):
             return
         self._running = False
         self.assembly_run = AssemblyRun(result, self._settings())
-        self.viewport.hide_heatmap()
+        self._refresh_heatmap()
         for issue in result.warnings:
             self.log(f"Warning: {issue.message}")
         self._show_assembly_results()
         self.results_pages.setCurrentIndex(2)
         self.show_results_panel()
-        _, words = shoulder_verdict(result, self.motor(), Inputs.GEAR_RATIO)
+        _, words = motor_check(result, SHOULDER, self.motor(), Inputs.GEAR_RATIO)
         self.say(f"Solved the assembly of {len(self.assembly.members)} members in {elapsed:.2f} seconds. {words}")
         self.log(f"Solved the assembly of {len(self.assembly.members)} members in {elapsed:.2f} s. {words}")
         self._refresh_state()
@@ -1476,9 +1597,15 @@ class MainWindow(QMainWindow):
         self._refresh_state()
         QMessageBox.critical(self, "Assembly can't be solved", "\n\n".join(p.message for p in problems))
 
+    def _joint_motors(self) -> dict:
+        """The motor holding each held joint: the drive motor at the shoulder, else the joint's own, or None."""
+        motors = {j.id: motor_called(j.motor) for j in self.assembly.joints if j.kind == REVOLUTE and j.held}
+        motors[SHOULDER] = self.motor()
+        return motors
+
     def _show_assembly_results(self) -> None:
         if self.assembly_run is not None:
-            self.assembly_results.show_result(self.assembly_run.result, self.angle, self.motor(), Inputs.GEAR_RATIO)
+            self.assembly_results.show_result(self.assembly_run.result, self.angle, self._joint_motors(), Inputs.GEAR_RATIO)
 
     # -------------------- Report --------------------
 

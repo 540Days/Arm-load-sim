@@ -47,6 +47,8 @@ def window(opened: MainWindow, monkeypatch: pytest.MonkeyPatch) -> MainWindow:
     opened.run = None
     opened.assembly_run = None
     if opened.assembly is not None:   # back to the one-member model
+        opened._editing = None
+        opened.assembly.update(opened.assembly.load("L1"), member="M1")
         for member in opened.assembly.members[1:]:
             opened.assembly.remove_member(member.id)
         opened.assembly.update(opened.assembly.member("M1"), visible=True)
@@ -201,12 +203,12 @@ def test_orbit_pan_and_zoom_work_at_the_first_try(opened: MainWindow, window: Ma
     assert np.linalg.norm(np.array(camera.GetFocalPoint()) - focus) > 0.01
     assert camera_direction(window) == pytest.approx(before)
 
-    # Scrolling up zooms out and scrolling down zooms in, in perspective and orthographic views.
+    # The wheel forward zooms in and back zooms out, in perspective and orthographic views.
     for orthographic in (False, True):
         window.projection_checkbox.setChecked(orthographic)
         size = camera.GetParallelScale if orthographic else camera.GetDistance
         before = size()
-        for notch, closer in ((120, False), (-120, True), (-120, True)):
+        for notch, closer in ((120, True), (-120, False), (-120, False)):
             spin_wheel(view.plotter, middle, notch)
             assert (size() < before) is closer, (orthographic, notch)
             before = size()
@@ -855,8 +857,10 @@ def test_members_can_be_hidden_one_by_one(window: MainWindow) -> None:
 
 def test_an_added_member_and_joint_can_be_picked_and_lit_up(window: MainWindow) -> None:
     add_member(window)
+    window.payload_boxes[1].setValue(200)   # off the elbow, which the payload would cover
     view = window.viewport
-    view.fit()
+    view.look_from(VIEWS["Front"])   # looking along -Z, at the side of M2 that faces +Z
+    wait_for_camera(window)
     view.plotter._render()
     ratio = window.devicePixelRatioF()
 
@@ -865,7 +869,7 @@ def test_an_added_member_and_joint_can_be_picked_and_lit_up(window: MainWindow) 
         return round(point.x() * ratio), round((view.plotter.height() - point.y()) * ratio)
 
     member = window.assembly.member("M2")
-    middle = member.to_assembly(geometry.closest_on_arm(window.arm, [0, 0.3, 0.02]))
+    middle = member.to_assembly(geometry.closest_on_arm(window.arm, [0.005, 0.3, window.arm["depth"]]))
     assert view.part_at(*device(view._to_room(middle))) == "member:M2"
     assert view.part_at(*device(view._to_room(window.assembly.joint("J1").position))) == "joint:J1"
     view.picked.emit("joint:J1")
@@ -906,8 +910,182 @@ def test_an_assembly_that_would_fold_is_refused_with_the_reason(window: MainWind
 
 def test_removing_the_added_member_goes_back_to_the_one_member_model(window: MainWindow) -> None:
     add_member(window)
+    window.payload_member.setCurrentText("M2")
+    window.select("member:M2")
     QTest.mouseClick(window.remove_member_button, LEFT)
+    assert window.assembly.load("L1").member == "M1", "the payload goes back to M1, it isn't deleted"
     assert [m.id for m in window.assembly.members] == ["M1"] and [j.id for j in window.assembly.joints] == ["J0"]
     assert window.selected == "assembly" and "member:M2" not in window.tree.items and not window.viewport.member_actors
     window.on_run()
     assert window.run is not None and window.results_tabs.isTabEnabled(window.results_tabs.indexOf(window.chart_tab))
+
+
+# -------------------- Scrolling the panels --------------------
+
+def scroll(over: QWidget, dy: int, dx: int = 0, phase: Qt.ScrollPhase = Qt.ScrollPhase.ScrollUpdate) -> None:
+    place = QPointF(over.width() / 2, over.height() / 2)
+    event = QWheelEvent(place, over.mapToGlobal(place), QPoint(dx, dy), QPoint(dx * 2, dy * 2),
+                        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, phase, False)
+    QApplication.sendEvent(over, event)
+
+
+def test_trackpad_scrolling_in_the_panels_is_turned_round(window: MainWindow) -> None:
+    from PySide6.QtWidgets import QPlainTextEdit
+    plain = QPlainTextEdit("\n".join(map(str, range(400))))   # an ordinary panel, as Qt scrolls it
+    plain.resize(300, 200)
+    plain.show()
+    window.results_tabs.setCurrentWidget(window.log_view)
+    window.log_view.setPlainText("\n".join(map(str, range(400))))
+    settle()
+    ours = window.log_view
+    for area in (plain, ours):
+        area.verticalScrollBar().setValue(200)
+    scroll(plain.viewport(), -60)
+    scroll(ours.viewport(), -60)
+    normal = plain.verticalScrollBar().value() - 200
+    turned = ours.verticalScrollBar().value() - 200
+    assert normal != 0 and turned == -normal, "the same fingers move our panel the other way"
+
+    # A mouse wheel and sideways scrolling are left alone.
+    for area in (plain, ours):
+        area.verticalScrollBar().setValue(200)
+        scroll(area.viewport(), -120, phase=Qt.ScrollPhase.NoScrollPhase)
+    assert ours.verticalScrollBar().value() == plain.verticalScrollBar().value()
+    plain.close()
+
+
+def test_the_3d_view_is_not_turned_round(window: MainWindow) -> None:
+    """Two fingers still drag the picture the way they move: right and up."""
+    view, camera = window.viewport, window.viewport.plotter.camera
+    focus = np.array(camera.GetFocalPoint())
+    two_fingers(view.plotter, 30, -20)
+    moved = np.array(camera.GetFocalPoint()) - focus
+    assert moved @ view._camera_axes()[:, 0] < 0 and moved @ view._camera_axes()[:, 1] > 0
+
+
+# -------------------- Adjusting a held joint --------------------
+
+def test_a_held_joint_turns_only_while_it_is_being_adjusted(window: MainWindow) -> None:
+    put_pivot_on_the_arm(window)
+    add_member(window)
+    window.on_run()
+    view, before = window.viewport, np.asarray(window.viewport.member_actors["M2"].user_matrix).copy()
+    window.select("joint:J1")
+    assert not window.angle_editor.isVisible() and window.angle_button.isEnabled(), "no turning until you ask"
+
+    QTest.mouseClick(window.angle_button, LEFT)
+    assert window.angle_editor.isVisible()
+    window.angle_slider.setValue(40)
+    assert window.angle_number.value() == 40
+    moved = np.asarray(view.member_actors["M2"].user_matrix)
+    assert not np.allclose(moved, before), "the member beyond the joint follows the preview"
+    assert window.assembly.joint("J1").angle == 0, "a preview isn't saved"
+    assert window.sim_state() == mw.CURRENT, "nor does it touch the results"
+
+    QTest.mouseClick(window.angle_cancel, LEFT)
+    assert not window.angle_editor.isVisible()
+    assert np.asarray(view.member_actors["M2"].user_matrix) == pytest.approx(before)
+
+    QTest.mouseClick(window.angle_button, LEFT)
+    window.angle_number.setValue(-25)
+    QTest.mouseClick(window.angle_save, LEFT)
+    assert window.assembly.joint("J1").angle == -25 and not window.angle_editor.isVisible()
+    assert window.sim_state() == mw.CHANGED and "-25°" in window.joint_values["Saved angle"].text()
+    window.on_run()
+    assert window.assembly_run.result.assembly.member("M2") != window.assembly.member("M2"), "solved where it's drawn"
+    assert window.assembly_run.result.assembly.joint("J1").held, "and still held during the run"
+
+
+def test_leaving_or_running_while_adjusting_keeps_the_saved_angle(window: MainWindow) -> None:
+    add_member(window)
+    for leave in (lambda: window.select("assembly"), window.on_run):
+        window.select("joint:J1")
+        QTest.mouseClick(window.angle_button, LEFT)
+        window.angle_slider.setValue(70)
+        leave()
+        assert window._editing is None and window.assembly.joint("J1").angle == 0
+
+
+def test_the_payload_rides_on_the_member_that_carries_it(window: MainWindow) -> None:
+    add_member(window)
+    window.select("payload")
+    window.payload_member.setCurrentText("M2")
+    view = window.viewport
+    tip = window.assembly.member("M2").to_assembly(window.read_inputs().payload_on(window.arm))
+    assert view.payload_place == pytest.approx(view._to_room(tip))
+    window.select("joint:J1")
+    QTest.mouseClick(window.angle_button, LEFT)
+    window.angle_slider.setValue(60)
+    QTest.mouseClick(window.angle_save, LEFT)
+    turned = mw.posed(window.assembly).member("M2").to_assembly(window.read_inputs().payload_on(window.arm))
+    assert view.payload_place == pytest.approx(view._to_room(turned))
+
+
+def test_a_held_joint_without_a_motor_is_not_taken_as_unlimited(window: MainWindow) -> None:
+    put_pivot_on_the_arm(window)
+    add_member(window)
+    window.on_run()
+    joints = window.assembly_results.joints
+    checks = {joints.item(r, 0).text(): joints.item(r, 6).text() for r in range(joints.rowCount())}
+    assert checks["J1"] == "not checked" and "No motor rating" in window.assembly_results.summary.text()
+    window.select("joint:J1")
+    window.joint_motor.setCurrentIndex(window.joint_motor.findData(mw.DEFAULT_MOTOR.label))
+    window.on_run()
+    checks = {joints.item(r, 0).text(): joints.item(r, 6).text() for r in range(joints.rowCount())}
+    assert checks["J1"] in ("OK", "SLOW", "STALL")
+
+
+# -------------------- Heatmap of an assembly --------------------
+
+def test_the_heatmap_shows_every_member_of_an_assembly_on_one_scale(window: MainWindow) -> None:
+    from visualisation.stress_heatmap import MEMBER_ARRAY
+    put_pivot_on_the_arm(window)
+    add_member(window)
+    window.member_rotation[2].setValue(-35)   # turned, so a misplaced heatmap would show
+    window.on_run()
+    window.heatmap_checkbox.setChecked(True)
+    view, result = window.viewport, window.assembly_run.result
+    actors = {"M1": view.arm_actor, "M2": view.member_actors["M2"]}
+    ranges = set()
+    for member_id, actor in actors.items():
+        mapper = actor.GetMapper()
+        assert mapper.GetScalarVisibility() and mapper.GetArrayName() == MEMBER_ARRAY + member_id
+        # What the mapper draws (for the first member, a smoothed copy made from the mesh) carries the array.
+        assert mapper.GetInput().GetPointData().HasArray(MEMBER_ARRAY + member_id)
+        ranges.add(tuple(np.round(mapper.GetScalarRange(), 9)))
+        values = view.mesh.point_data[MEMBER_ARRAY + member_id]
+        assert np.nanmax(values) == pytest.approx(result.member_stress(member_id, window.angle) / 1e6, rel=0.05)
+    assert len(ranges) == 1, "both members use the same colour scale"
+    assert not np.allclose(view.mesh.point_data[MEMBER_ARRAY + "M1"], view.mesh.point_data[MEMBER_ARRAY + "M2"])
+    assert view._heatmap_scalar_bar is not None and window.heatmap_mode.isEnabled()
+
+    # The peak marker sits on the vertex the peak came from, wherever that member has been turned.
+    peak = view._heatmap_peak
+    member = result.assembly.member(peak.member)
+    place = view._to_room(member.to_assembly(view.mesh.points[peak.vertex_index]))
+    assert np.asarray(view._peak_marker.user_matrix)[:3, 3] == pytest.approx(place)
+
+    window.heatmap_mode.setCurrentIndex(1)   # safety factor: the legend follows
+    assert view._heatmap_scalar_bar.GetTitle() == "Safety factor"
+    window.set_angle(60)
+    assert view.heatmap_shown
+
+    window.member_position[0].setValue(5)    # out of date: plain metal until Run
+    assert not view.heatmap_shown and not view.member_actors["M2"].GetMapper().GetScalarVisibility()
+    window.heatmap_mode.setCurrentIndex(0)
+    window.heatmap_checkbox.setChecked(False)
+
+
+def test_a_member_without_a_result_is_grey_not_a_copy(window: MainWindow) -> None:
+    from visualisation.stress_heatmap import MEMBER_ARRAY
+    from visualisation.stress_heatmap import HeatmapMode
+    put_pivot_on_the_arm(window)
+    add_member(window)
+    window.on_run()
+    result = window.assembly_run.result
+    partial = result.__class__(**{**result.__dict__, "members": {"M1": result.members["M1"]}})
+    window.viewport.show_assembly_heatmap(partial, 0, HeatmapMode.NORMAL_STRESS)
+    assert np.isnan(window.viewport.mesh.point_data[MEMBER_ARRAY + "M2"]).all()
+    assert np.isfinite(window.viewport.mesh.point_data[MEMBER_ARRAY + "M1"]).all()
+    window.viewport.hide_heatmap()
+    assert not any(name.startswith(MEMBER_ARRAY) for name in window.viewport.mesh.point_data.keys())

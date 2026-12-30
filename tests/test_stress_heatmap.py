@@ -192,3 +192,68 @@ def test_stress_shows_as_its_size_in_mpa_and_missing_stays_missing() -> None:
 def test_zero_stress_still_has_a_scale() -> None:
     shown, (low, high), _ = display_values(np.zeros(4), HeatmapMode.NORMAL_STRESS)
     assert low < high and (shown == 0).all()
+
+
+# -------------------- Assemblies: one heatmap per member, one scale --------------------
+
+from simulation.assembly import FIXED, single_member  # noqa: E402
+from simulation.assembly_solver import solve_assembly  # noqa: E402
+from simulation.materials import MATERIALS  # noqa: E402
+from visualisation.stress_heatmap import display_values, shared_scale  # noqa: E402
+
+
+def two_bar_result(save_stl: Callable, mass: float = 1.0):
+    bar = load_arm(save_stl(box(0.020, 0.010, 0.2)), units="m")
+    assembly = single_member(bar, "bar", (0, 0, 0), (0, 0.2, 0), mass)
+    assembly.loads[0] = assembly.update(assembly.loads[0], member="M2")
+    assembly.add_member("bar", position=(0, 0.2, 0), rotation=(0, 0, 0))
+    assembly.add_joint(FIXED, "M1", "M2", (0, 0.2, 0))
+    return bar, solve_assembly(assembly)
+
+
+def test_one_member_assembly_heatmap_matches_the_single_member_one(save_stl: Callable) -> None:
+    bar = load_arm(save_stl(box(0.020, 0.010, 0.4)), units="m")
+    inputs = Inputs(load_mass=2.0, pivot_position=(0, 0, 0), payload_position=(0, 0.4, 0))
+    single = StressHeatmap(bar).scalar_values(inputs, solve_beam(bar, inputs), 30, HeatmapMode.NORMAL_STRESS)
+    result = solve_assembly(single_member(bar, "bar", (0, 0, 0), (0, 0.4, 0), 2.0))
+    member = StressHeatmap(bar).member_values(result.members["M1"].bending, 1.0, 30, HeatmapMode.NORMAL_STRESS)
+    assert np.abs(member).max() == pytest.approx(np.abs(single).max(), rel=0.01)
+
+
+def test_each_member_gets_its_own_stress(save_stl: Callable) -> None:
+    bar, result = two_bar_result(save_stl)
+    heatmap = StressHeatmap(bar)
+    strength = MATERIALS[result.assembly.member("M1").material]["yield"]
+    values = {m: heatmap.member_values(result.members[m].bending, strength, 0, HeatmapMode.NORMAL_STRESS)
+              for m in ("M1", "M2")}
+    for member_id, stress in values.items():
+        # The box's corners are vertices, so the heatmap's peak is the member's own peak from the solver.
+        assert np.abs(stress).max() == pytest.approx(result.member_stress(member_id, 0), rel=1e-3), member_id
+    assert np.abs(values["M1"]).max() > 1.5 * np.abs(values["M2"]).max(), "the inner bar carries more"
+    assert not np.allclose(values["M1"], values["M2"]), "never the first member's values for every member"
+
+
+def test_members_share_one_colour_scale(save_stl: Callable) -> None:
+    low, high = np.full(4, 20e6), np.full(4, 100e6)
+    shown, scalar_range, _ = shared_scale({"M1": low, "M2": high}, HeatmapMode.NORMAL_STRESS)
+    assert scalar_range == (0.0, pytest.approx(100.0)), "the legend runs to the highest member's stress"
+    assert shown["M1"] == pytest.approx(20.0) and shown["M2"] == pytest.approx(100.0), "in MPa, the same on both"
+    # Safety factors: one range for both, from the weakest member up.
+    shown, (lowest, top), _ = shared_scale({"M1": np.full(4, 2.0), "M2": np.full(4, 40.0)}, HeatmapMode.SAFETY_FACTOR)
+    assert lowest == pytest.approx(2.0) and shown["M2"] == pytest.approx(min(40.0, top))
+
+
+def test_missing_or_broken_member_results_show_as_missing_without_crashing(save_stl: Callable) -> None:
+    bar, result = two_bar_result(save_stl)
+    heatmap = StressHeatmap(bar)
+    broken = result.members["M1"].bending.copy()
+    broken[0, 3, 1] = np.nan
+    for bending in (None, broken, np.zeros((2, 3, 3))):
+        values = heatmap.member_values(bending, 1.0, 0, HeatmapMode.NORMAL_STRESS)
+        assert np.isnan(values).all()
+    shown, scalar_range, _ = shared_scale({"M1": np.full(4, np.nan), "M2": np.full(4, np.nan)}, HeatmapMode.NORMAL_STRESS)
+    assert np.isnan(shown["M1"]).all() and scalar_range[1] > 0
+    shown, _, _ = shared_scale({"M1": np.zeros(4)}, HeatmapMode.NORMAL_STRESS)
+    assert shown["M1"] == pytest.approx(0.0), "zero stress is the bottom of the scale, not missing"
+    no_stress = heatmap.member_values(np.zeros_like(result.members["M1"].bending), 1.0, 0, HeatmapMode.SAFETY_FACTOR)
+    assert np.isinf(no_stress).all() and display_values(no_stress, HeatmapMode.SAFETY_FACTOR)[1][0] > 0

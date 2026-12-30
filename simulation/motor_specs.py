@@ -54,3 +54,8 @@ MOTORS = {
 }
 
 DEFAULT_MOTOR = MOTORS["11 W"][1]
+
+
+def motor_called(label: str) -> Motor | None:
+    """The motor with this label, such as "11 W, 200 rpm (18:1)", or None."""
+    return next((m for motors in MOTORS.values() for m in motors if m.label == label), None)

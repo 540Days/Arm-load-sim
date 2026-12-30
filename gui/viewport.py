@@ -25,11 +25,20 @@ from vtkmodules.vtkRenderingCore import VTKIS_NONE, VTKIS_PAN, VTKIS_ROTATE
 
 from gui.theme import ACCENT, AXIS_COLOURS, WINDOW
 from gui.view_cube import FACE_DIRECTIONS, ViewCube
-from simulation.assembly import FIRST_MEMBER, REVOLUTE, SHOULDER, Assembly, describe_axis
+from simulation.assembly import FIRST_MEMBER, PAYLOAD, REVOLUTE, SHOULDER, Assembly, describe_axis
 from simulation.engine import GRAVITY, Beam, Inputs, payload_force
 from simulation.geometry import PIVOT_AXIS, SWING_PLANES, Arm, arm_pose, plane_label, ray_intersect_arm
 from visualisation.force_display import LONGEST, ForceDisplay, Label, aim, draw_on_top
-from visualisation.stress_heatmap import HeatmapMode, StressHeatmap
+from simulation.materials import MATERIALS
+from visualisation.stress_heatmap import (
+    MEMBER_ARRAY,
+    HeatmapMode,
+    StressHeatmap,
+    StressPeak,
+    lookup_table,
+    scalar_bar_for,
+    shared_scale,
+)
 from visualisation.units import grams, mpa, newtons, safety_text
 
 BACKGROUND = WINDOW
@@ -50,7 +59,7 @@ OPENING_VIEW = np.array([0.43, 0.34, 0.84])   # mostly from the front
 
 START_HINT = "Choose an STL file to see the arm here."
 HINT = ("Click a part to select it · drag the payload to move it · orbit: right-drag or twist · "
-        "pan: middle-drag or two fingers · zoom: pinch, or scroll down to zoom in and up to zoom out")
+        "pan: middle-drag or two fingers · zoom: wheel or pinch")
 ROLL_HINT = "The arm stays level and rolls around its own length.\n" + HINT
 
 TURN_KEYS = {
@@ -318,7 +327,7 @@ class Viewport(QFrame):
         turn = self.pose[:3, :3]
 
         # The force is the one the sums use, turned with the arm.
-        self.payload_place = self._to_room(inputs.payload_on(self.arm))
+        self.payload_place = self._to_room(self._carried(inputs.payload_on(self.arm)))
         self.payload.user_matrix = placed(np.eye(3) * self._payload_radius(), self.payload_place)
         self.force.show(self.payload_place, turn @ payload_force(inputs, angle), length)
 
@@ -369,10 +378,60 @@ class Viewport(QFrame):
         self._heatmap_visible = True
         self.draw()
 
+    def show_assembly_heatmap(self, result: Any, angle_deg: float, mode: HeatmapMode) -> None:
+        """Colour every member by its own stress from an assembly run, on one scale with one legend.
+
+        Each member's values come from its own beam result and material, on the shared mesh's
+        vertices in that member's own axes, so they move with the member's matrix and can't slide off it.
+        """
+        if self.arm is None or self._heatmap is None or self.mesh is None:
+            return
+        self._heatmap_mode = mode
+        if self._heatmap_scalar_bar is not None:
+            self.plotter.remove_scalar_bar(render=False)
+            self._heatmap_scalar_bar = None
+        members = result.assembly.members
+        raw = {m.id: self._heatmap.member_values(
+            getattr(result.members.get(m.id), "bending", None), MATERIALS[m.material]["yield"], angle_deg, mode)
+            for m in members}
+        shown, scalar_range, capped = shared_scale(raw, mode)
+        lut = lookup_table(mode, scalar_range)
+        actors = {FIRST_MEMBER: self.arm_actor, **self.member_actors}
+        for member_id, values in shown.items():
+            name = MEMBER_ARRAY + member_id
+            self.mesh.point_data[name] = values
+            if member_id not in actors:
+                continue
+            mapper = actors[member_id].GetMapper()
+            mapper.SetScalarModeToUsePointFieldData()
+            mapper.SelectColorArray(name)
+            mapper.SetColorModeToMapScalars()
+            mapper.SetLookupTable(lut)
+            mapper.SetScalarRange(*scalar_range)
+            mapper.SetScalarVisibility(True)
+            mapper.Update()
+        missing = any(np.isnan(values).any() for values in shown.values())
+        self._heatmap_scalar_bar = scalar_bar_for(self.plotter, lut, mode, scalar_range, missing)
+        self._heatmap_peak = _assembly_peak(result, self._heatmap, angle_deg)
+        self._heatmap_cap = scalar_range[1] if capped else None
+        self._update_peak_marker()
+        self._update_heatmap_info()
+        self._heatmap_info.setVisible(True)
+        self._heatmap_visible = True
+        self.draw()
+
+    @property
+    def heatmap_shown(self) -> bool:
+        return self._heatmap_visible
+
     def hide_heatmap(self) -> None:
-        """Restore the arm to its default colour and remove the legend."""
+        """Restore every member to its default colour and remove the legend."""
         if self.arm is None or self._heatmap is None or self.mesh is None or self.arm_actor is None:
             return
+        for actor in self.member_actors.values():
+            mapper = actor.GetMapper()
+            mapper.SetScalarVisibility(False)
+            mapper.SetScalarModeToDefault()
         StressHeatmap.remove_from_mesh(self.mesh, self.arm_actor, self._heatmap_scalar_bar)
         if self._heatmap_scalar_bar is not None:
             self.plotter.remove_scalar_bar(render=False)
@@ -450,6 +509,23 @@ class Viewport(QFrame):
                 axis = self.pose[:3, :3] @ joint.unit_axis()
                 line.user_matrix = placed(aim(axis)[:, [1, 2, 0]] * 0.06 * self.arm["arm_length"], place)
 
+    def _carrier_id(self) -> str:
+        if self.assembly is None or not any(load.id == PAYLOAD for load in self.assembly.loads):
+            return FIRST_MEMBER
+        return self.assembly.load(PAYLOAD).member
+
+    def _carrier_matrix(self) -> np.ndarray:
+        """Where the member that carries the payload sits in assembly axes. The first member doesn't move."""
+        carrier = self._carrier_id()
+        if carrier == FIRST_MEMBER or not self.assembly.has_member(carrier):
+            return np.eye(4)
+        return self.assembly.member(carrier).matrix()
+
+    def _carried(self, local: ArrayLike) -> np.ndarray:
+        """A place in the carrying member's axes, in assembly axes."""
+        matrix = self._carrier_matrix()
+        return matrix[:3, :3] @ np.asarray(local, dtype=float) + matrix[:3, 3]
+
     def _member_boxes(self, pose: np.ndarray) -> list[np.ndarray]:
         """The corners of each drawn added member, placed in the room with this pose."""
         if self.assembly is None:
@@ -475,10 +551,12 @@ class Viewport(QFrame):
         if self._heatmap_peak is None:
             return
         peak = self._heatmap_peak
-        x, y, z = peak.location * 1000
+        where = f"in {peak.member}, {peak.along * 1000:.1f} mm along it" if peak.member \
+            else f"{peak.along * 1000:.1f} mm along the arm"
         low = "red is a low safety factor" if self._heatmap_mode == HeatmapMode.SAFETY_FACTOR else "blue is low stress"
+        scale = "\nOne scale for every member" if peak.member else ""
         self._heatmap_info.setText(
-            f"Peak stress {mpa(abs(peak.value))}, {y:.1f} mm along the arm\n"
+            f"Peak stress {mpa(abs(peak.value))}, {where}{scale}\n"
             f"Lowest safety factor {safety_text(peak.safety_factor)}\n"
             f"Beam-model estimate: {low}, not missing data"
             + (f"\nFactors of {self._heatmap_cap:.0f} or more show at the top of the scale"
@@ -615,8 +693,9 @@ class Viewport(QFrame):
             title = "Shoulder pivot"
         else:
             x, y, z = inputs.payload_on(arm) * 1000
+            carrier = self._carrier_id()
             body = (f"{grams(inputs.load_mass)} · {newtons(inputs.load_mass * GRAVITY)}"
-                    f"<br>X {x:.1f}  Y {y:.1f}  Z {z:.1f} mm<br>Drag to move it")
+                    f"<br>X {x:.1f}  Y {y:.1f}  Z {z:.1f} mm, in {carrier}'s axes<br>Drag to move it")
             title = "Payload"
         return f"<b>{title}</b><br>{body}<br><i>Click to edit its properties</i>"
 
@@ -664,9 +743,13 @@ class Viewport(QFrame):
         return ends[0], direction / np.linalg.norm(direction)
 
     def drag_payload(self, x: int, y: int) -> None:
-        """Follow the arm's surface. Over a hole or off the arm, slide along its flat side."""
+        """Follow the carrying member's surface. Over a hole or off it, slide along its flat side.
+
+        Places are worked out, and sent, in the carrying member's own axes.
+        """
         start, direction = self._sight_line(x, y)
-        turn, shift = self.pose[:3, :3], self.pose[:3, 3]
+        placing = self.pose @ self._carrier_matrix()
+        turn, shift = placing[:3, :3], placing[:3, 3]
         start, direction = turn.T @ (start - shift), turn.T @ direction
         place = ray_intersect_arm(self.arm, start, direction)
         if place is None:
@@ -717,7 +800,7 @@ class Viewport(QFrame):
         points = list(self._pivot_line_ends())
         for angle in range(0, 91, 5):
             pose = arm_pose(inputs.swing_plane, angle, inputs.pivot_position)
-            payload = pose[:3, :3] @ inputs.payload_on(self.arm) + pose[:3, 3]
+            payload = pose[:3, :3] @ self._carried(inputs.payload_on(self.arm)) + pose[:3, 3]
             points += [*(box @ pose[:3, :3].T + pose[:3, 3]), *np.reshape(self._member_boxes(pose), (-1, 3)),
                        payload, payload - [0, LONGEST * length, 0]]
         return np.array(points)
@@ -1007,6 +1090,24 @@ def _from_trackpad(event: QWheelEvent) -> bool:
     return event.phase() != Qt.ScrollPhase.NoScrollPhase
 
 
+def _assembly_peak(result: Any, heatmap: StressHeatmap, angle_deg: float) -> StressPeak | None:
+    """The vertex with the largest stress in any member, from that member's own result, in assembly axes."""
+    best = None
+    for member in result.assembly.members:
+        sigma = heatmap.member_values(getattr(result.members.get(member.id), "bending", None), 0.0, angle_deg,
+                                      HeatmapMode.NORMAL_STRESS)
+        if not np.isfinite(sigma).any():
+            continue
+        index = int(np.nanargmax(np.abs(sigma)))
+        value = float(sigma[index])
+        if best is None or abs(value) > abs(best.value):
+            strength = MATERIALS[member.material]["yield"]
+            best = StressPeak(value, index, member.to_assembly(heatmap.vertices[index]),
+                              strength / abs(value) if value else math.inf, member.id,
+                              float(heatmap.vertices[index, 1]))
+    return best
+
+
 def _round_step(size: float) -> float:
     """The nearest 1, 2 or 5 times a power of ten at or below this size."""
     power = 10 ** math.floor(math.log10(size))
@@ -1014,15 +1115,8 @@ def _round_step(size: float) -> float:
 
 
 def _wheel_zoom(event: QWheelEvent) -> float:
-    """How much a turn of the mouse wheel zooms: scrolling up zooms out, scrolling down zooms in.
-
-    Ctrl + wheel is how Windows sends a trackpad pinch, so it keeps the pinch's own direction:
-    spreading the fingers zooms in.
-    """
-    notches = event.angleDelta().y() / NOTCH
-    if not event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-        notches = -notches
-    return WHEEL_ZOOM ** notches
+    """How much a turn of the mouse wheel zooms: forward (away from you) zooms in, as VTK's own wheel did."""
+    return WHEEL_ZOOM ** (event.angleDelta().y() / NOTCH)
 
 
 def _less_motion() -> bool:

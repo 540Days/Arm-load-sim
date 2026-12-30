@@ -188,7 +188,7 @@ def _check_loads(assembly: Assembly) -> list[Issue]:
             issues.append(Issue(ERROR, load.id, f"Load {load.id}'s position isn't a number."))
             continue
         member = assembly.member(load.member)
-        gap = distance_to_arm(assembly.geometry_of(member), member.to_member(load.position))
+        gap = distance_to_arm(assembly.geometry_of(member), load.position)   # loads sit in their member's axes
         if gap > CONTACT_TOLERANCE:
             issues.append(Issue(WARNING, load.id, (
                 f"Load {load.id} is {gap * 1000:.1f} mm from {load.member}'s metal. The solver hangs it from "

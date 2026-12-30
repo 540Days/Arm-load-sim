@@ -3,14 +3,20 @@
 This is only the description of the model. Drawing it is in gui/viewport.py, checking it in
 simulation/validation.py and solving it in simulation/assembly_solver.py.
 
-Every place is in assembly axes, which are the first member's arm axes (see simulation/geometry.py):
-the same axes the Pivot and Payload X / Y / Z are typed in, in metres. The whole assembly swings
+Members and joints are placed in assembly axes, which are the first member's arm axes (see
+simulation/geometry.py), in metres, as built: with every held joint at 0°. A load sits in the axes
+of the member that carries it, so it moves with that member. For the first member those are the
+same axes the Pivot and Payload X / Y / Z have always been typed in. The whole assembly swings
 about the shoulder pivot, so the arm-angle slider turns all of it together.
+
+A held revolute joint has a configured angle. posed() turns everything beyond it to that angle
+before it is drawn or solved. That is configuration only: the solver still holds the joint still.
 
 Members are instances of a geometry. Many members can share one STL: it is read and measured
 once, and each member only adds where it sits and what it is made of.
 """
 
+import math
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -84,6 +90,8 @@ class Joint:
     axis: Vector = (0.0, 0.0, 1.0)
     held: bool = False
     name: str = ""
+    angle: float = 0.0     # degrees side B is turned about the axis from where it was built. Held joints only
+    motor: str = ""        # label of the motor that holds it (motor_specs), or "" for no rating
 
     @property
     def members(self) -> tuple[str, str]:
@@ -105,11 +113,11 @@ class Joint:
 
 @dataclass(frozen=True)
 class Load:
-    """A mass carried by a member, at a place in assembly axes. Its weight follows gravity."""
+    """A mass carried by a member. Its weight follows gravity."""
 
     id: str
     member: str
-    position: Vector
+    position: Vector  # m, in the carrying member's own axes
     mass: float      # kg
     name: str = ""
 
@@ -202,6 +210,55 @@ class Assembly:
 
     def remove_joint(self, joint_id: str) -> None:
         self.joints = [j for j in self.joints if j.id != joint_id]
+
+
+def _turn_about(place: ArrayLike, axis: np.ndarray, degrees: float) -> np.ndarray:
+    """A 4x4 matrix that turns things this many degrees about a line through place, along axis."""
+    turn = np.eye(4)
+    turn[:3, :3] = Rotation.from_rotvec(axis * math.radians(degrees)).as_matrix()
+    turn[:3, 3] = np.asarray(place, dtype=float) - turn[:3, :3] @ np.asarray(place, dtype=float)
+    return turn
+
+
+def posed(assembly: Assembly, preview: dict[str, float] | None = None) -> Assembly:
+    """A copy with every held revolute joint turned to its angle, carrying what lies beyond it.
+
+    preview gives angles to use instead of the saved ones, for drawing a joint while it is edited.
+    "Beyond" is the side away from the ground. A closed loop is posed along the first path found
+    to each member, and the joint that closes it is not checked for fit.
+    """
+    angles = {j.id: j.angle for j in assembly.joints} | (preview or {})
+    moves, joint_moves, todo = {GROUND: np.eye(4)}, {}, [GROUND]
+    while todo:
+        here = todo.pop(0)
+        for joint in assembly.joints:
+            if here not in joint.members or joint.id in joint_moves:
+                continue
+            joint_moves[joint.id] = moves[here]
+            other = joint.member_b if joint.member_a == here else joint.member_a
+            if other in moves or not assembly.has_member(other):
+                continue
+            turn = np.eye(4)
+            angle = angles.get(joint.id, 0.0)
+            if joint.kind == REVOLUTE and joint.held and not joint.grounded and angle and np.linalg.norm(joint.axis):
+                turn = _turn_about(joint.position, joint.unit_axis(), angle if joint.member_a == here else -angle)
+            moves[other] = moves[here] @ turn
+            todo.append(other)
+
+    copy = Assembly(dict(assembly.geometries), list(assembly.members), list(assembly.joints), list(assembly.loads),
+                    assembly.swing_plane)
+    for i, member in enumerate(copy.members):
+        move = moves.get(member.id, np.eye(4))
+        if not np.allclose(move, np.eye(4)):
+            matrix = move @ member.matrix()
+            copy.members[i] = replace(member, position=_vector(matrix[:3, 3]), rotation=_vector(
+                Rotation.from_matrix(matrix[:3, :3]).as_euler("xyz", degrees=True)))
+    for i, joint in enumerate(copy.joints):
+        move = joint_moves.get(joint.id, np.eye(4))
+        if not np.allclose(move, np.eye(4)):
+            copy.joints[i] = replace(joint, position=_vector(move[:3, :3] @ joint.position + move[:3, 3]),
+                                     axis=_vector(move[:3, :3] @ joint.axis))
+    return copy
 
 
 def shoulder_axis(swing_plane: str) -> Vector:

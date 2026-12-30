@@ -15,6 +15,11 @@ PyNite and the existing engine, so the heatmap is consistent with the table's
 Vertices that lie on holes are still coloured, but the section properties used
 for them come from the idealised solid slice, not from the local absence of
 metal.  This is a visualisation of the beam model, not a separate FEA result.
+
+In an assembly every member is an instance of the same STL, solved as its own beam. Each member's
+stress comes from its own bending (simulation.assembly_solver.MemberResult) and its own yield
+strength, on the same vertices, which are in the member's own axes. So a member's colours move
+with it, and one scale covers every member.
 """
 
 import math
@@ -47,7 +52,9 @@ MISSING_COLOUR = "#5A5F6A"
 STRESS_CMAP: Colormap = LinearSegmentedColormap.from_list("stress", SCALE, N=256).with_extremes(bad=MISSING_COLOUR)
 SAFETY_CMAP: Colormap = STRESS_CMAP.reversed()
 
-STRESS_TITLE = "Stress (MPa)"
+# Stress is shown by its size, so tension and compression look the same. The title says so, in plain
+# letters: VTK turns "|σ|" into maths text and drops the bars.
+STRESS_TITLE = "Stress size (MPa)"
 SAFETY_TITLE = "Safety factor"
 
 
@@ -93,8 +100,10 @@ class StressPeak:
 
     value: float            # Pa, signed normal stress
     vertex_index: int
-    location: np.ndarray    # arm axes, metres
+    location: np.ndarray    # arm axes (assembly axes for an assembly), metres
     safety_factor: float
+    member: str = ""        # in an assembly, the member it is in
+    along: float = 0.0      # metres along that member, or along the arm
 
 
 class StressHeatmap:
@@ -120,10 +129,20 @@ class StressHeatmap:
 
         Positive values are tension, negative values are compression.
         """
+        sigma = self.stress_from(beam.bending, angle_deg)
+        self._signed_stress = sigma
+        self._angle_deg = angle_deg
+        self._inputs = inputs
+        return sigma
+
+    def stress_from(self, bending_pair: np.ndarray, angle_deg: float) -> np.ndarray:
+        """Signed normal stress (Pa) at every vertex, from bending solved level and upright.
+
+        bending_pair has the shape of Beam.bending and MemberResult.bending: (2, slices, 3).
+        """
         angle = math.radians(angle_deg)
         mix = np.array([math.cos(angle), math.sin(angle)])
-        # beam.bending shape: (2, n_slices, 3); mix projects level/upright.
-        bending = np.tensordot(mix, beam.bending, axes=1)  # (n_slices, 3)
+        bending = np.tensordot(mix, bending_pair, axes=1)  # (n_slices, 3)
 
         places = self.section.places
         y = np.clip(self._y, places[0], places[-1])
@@ -152,12 +171,22 @@ class StressHeatmap:
         # Signed bending stress: offset @ bend @ [Mx, Mz].
         coeff = np.einsum("ij,ijk->ik", offset, bend)  # (n_vertices, 2)
         sigma_bending = coeff[:, 0] * mx + coeff[:, 1] * mz
-        sigma = sigma_bending + pull / area
+        return sigma_bending + pull / area
 
-        self._signed_stress = sigma
-        self._angle_deg = angle_deg
-        self._inputs = inputs
-        return sigma
+    def member_values(self, bending_pair: np.ndarray | None, yield_stress: float, angle_deg: float,
+                      mode: "HeatmapMode") -> np.ndarray:
+        """Stress (Pa, signed) or safety factor at every vertex for one member of an assembly.
+
+        A member with no usable result gets missing values, drawn grey, never another member's.
+        """
+        expected = (2, len(self.section.places), 3)
+        if bending_pair is None or np.shape(bending_pair) != expected or not np.isfinite(bending_pair).all():
+            return np.full(len(self.vertices), np.nan)
+        sigma = self.stress_from(bending_pair, angle_deg)
+        if mode == HeatmapMode.NORMAL_STRESS:
+            return sigma
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(np.abs(sigma) > 0, yield_stress / np.abs(sigma), math.inf)
 
     def safety_factors(self) -> np.ndarray:
         """Return yield / |sigma| for the stress last computed by ``compute``."""
@@ -179,7 +208,7 @@ class StressHeatmap:
         idx = int(np.argmax(np.abs(self._signed_stress)))
         value = float(self._signed_stress[idx])
         sf = self._inputs.material["yield"] / abs(value) if value != 0 else math.inf
-        return StressPeak(value, idx, self.vertices[idx].copy(), sf)
+        return StressPeak(value, idx, self.vertices[idx].copy(), sf, along=float(self.vertices[idx, 1]))
 
     def scalar_values(
         self, inputs: Inputs, beam: Beam, angle_deg: float, mode: HeatmapMode,
@@ -257,16 +286,11 @@ class StressHeatmap:
         """
         values = self.scalar_values(inputs, beam, angle_deg, mode)
         array_name = mode.value
-        stress = mode == HeatmapMode.NORMAL_STRESS
-        cmap, title = (STRESS_CMAP, STRESS_TITLE) if stress else (SAFETY_CMAP, SAFETY_TITLE)
         values, scalar_range, capped = display_values(values, mode)
 
         mesh.point_data[array_name] = values
         mesh.set_active_scalars(array_name, preference="point")
-
-        lut = pv.LookupTable(cmap=cmap)
-        lut.SetRange(*scalar_range)
-        lut.nan_color = MISSING_COLOUR
+        lut = lookup_table(mode, scalar_range)
 
         mapper = actor.GetMapper()
         mapper.SetScalarModeToUsePointData()
@@ -276,23 +300,7 @@ class StressHeatmap:
         mapper.SetScalarRange(*scalar_range)
         mapper.Update()
 
-        scalar_bar = plotter.add_scalar_bar(
-            title=title,
-            lookup_table=lut,
-            vertical=True,
-            height=0.5,
-            width=0.08,
-            position_x=0.02,
-            position_y=0.25,
-            label_font_size=12,
-            title_font_size=13,
-            color="#E6E9EF",
-            fmt=f"%.{stress_digits(scalar_range[1]) if stress else 1}f",
-            n_labels=5,
-            bold=False,
-            shadow=True,
-            nan_annotation=bool(np.isnan(values).any()),
-        )
+        scalar_bar = scalar_bar_for(plotter, lut, mode, scalar_range, bool(np.isnan(values).any()))
 
         return {
             "scalar_bar": scalar_bar,
@@ -308,11 +316,12 @@ class StressHeatmap:
         mapper = actor.GetMapper()
         mapper.SetScalarVisibility(False)
         mapper.SetLookupTable(None)
+        mapper.SetScalarModeToDefault()
         mapper.Update()
         if scalar_bar is not None:
             scalar_bar.SetVisibility(False)
-        for name in (HeatmapMode.NORMAL_STRESS.value, HeatmapMode.SAFETY_FACTOR.value):
-            if name in mesh.point_data:
+        for name in [*mesh.point_data.keys()]:
+            if name in (HeatmapMode.NORMAL_STRESS.value, HeatmapMode.SAFETY_FACTOR.value) or name.startswith(MEMBER_ARRAY):
                 del mesh.point_data[name]
         mesh.point_data.active_scalars_name = None
 
@@ -329,3 +338,50 @@ class StressHeatmap:
     @staticmethod
     def _interp3d(values: np.ndarray, prev: np.ndarray, idx: np.ndarray, t: np.ndarray) -> np.ndarray:
         return values[prev] + t[:, None, None] * (values[idx] - values[prev])
+
+
+MEMBER_ARRAY = "member stress "   # the point array for each member is this plus its id
+
+
+def lookup_table(mode: HeatmapMode, scalar_range: tuple[float, float]) -> pv.LookupTable:
+    lut = pv.LookupTable(cmap=STRESS_CMAP if mode == HeatmapMode.NORMAL_STRESS else SAFETY_CMAP)
+    lut.SetRange(*scalar_range)
+    lut.nan_color = MISSING_COLOUR
+    return lut
+
+
+def scalar_bar_for(plotter: pv.BasePlotter, lut: pv.LookupTable, mode: HeatmapMode,
+                   scalar_range: tuple[float, float], has_missing: bool) -> Any:
+    """The legend on the left of the 3D view: one for the arm, or one for every member together."""
+    stress = mode == HeatmapMode.NORMAL_STRESS
+    return plotter.add_scalar_bar(
+            title=STRESS_TITLE if stress else SAFETY_TITLE,
+            lookup_table=lut,
+            vertical=True,
+            height=0.5,
+            width=0.08,
+            position_x=0.02,
+            position_y=0.25,
+            label_font_size=12,
+            title_font_size=13,
+            color="#E6E9EF",
+            fmt=f"%.{stress_digits(scalar_range[1]) if stress else 1}f",
+            n_labels=5,
+            bold=False,
+            shadow=True,
+            nan_annotation=has_missing,
+        )
+
+
+def shared_scale(values: dict[str, np.ndarray], mode: HeatmapMode) -> tuple[dict[str, np.ndarray], tuple[float, float], bool]:
+    """Display values for several members on one colour scale, from the range over all of them.
+
+    So 20 MPa is the same colour in every member. Returns each member's display values, the range
+    and whether the top is capped, as display_values does for one.
+    """
+    keys = list(values)
+    if not keys:
+        return {}, (0.0, MIN_STRESS_PLOT / 1e6), False
+    shown, scalar_range, capped = display_values(np.concatenate([values[k] for k in keys]), mode)
+    pieces = np.split(shown, np.cumsum([len(values[k]) for k in keys])[:-1])
+    return dict(zip(keys, pieces)), scalar_range, capped

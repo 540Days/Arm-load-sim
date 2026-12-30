@@ -51,7 +51,7 @@ The window is laid out like a small CAD program: functions along the top, the mo
 
 Only the arm, the pivot and the payload are drawn, so only they can be picked in the 3D view. The motor and the material are settings of the model, shown in grey in the tree. Hovering over a part lights it up and says what it is.
 
-In the 3D view, right-drag orbits and middle-drag pans. Scrolling down zooms in and scrolling up zooms out; on a trackpad, two fingers pan and a pinch zooms. **Grid and axes** under the view shows or hides the floor grid and the axis arrows. From the keyboard, the arrow keys turn the view and plus and minus zoom.
+In the 3D view, right-drag orbits, middle-drag pans and the wheel zooms; on a trackpad, two fingers pan and a pinch zooms. In the panels, two fingers on a trackpad scroll the other way round from the system setting: fingers up moves the content down. **Grid and axes** under the view shows or hides the floor grid and the axis arrows. From the keyboard, the arrow keys turn the view and plus and minus zoom.
 
 After a run, a new motor updates the results at once, and so does letting go of the payload. Any other change marks them out of date until you press Run: the status bar says so, and the heatmap and cross-section are hidden. A run that fails keeps the last good results, marked out of date, and writes the error to the Log tab.
 
@@ -61,9 +61,11 @@ The stress heatmap, and the cross-section, colour the arm from blue (low stress)
 
 **Add member** puts another instance of the imported STL beside the far end of the last member, joined to it by a held revolute joint (an elbow, then a wrist). The STL is read once and every member shares it; each member has its own position, rotation, material and visibility (the tick beside it in the model tree). **Add joint** adds a fixed joint between the first and last member. Select a member or joint to edit it on the right, or remove it there. Every position is in the first member's axes, the same ones the pivot and payload use, and the whole assembly swings about the shoulder pivot together.
 
-- **Fixed** joints let nothing move. **Revolute** joints turn about their axis; tick **Held** when a motor or brake stops them, and the results give the torque it must supply. A free revolute joint with nothing else holding it lets the arm fold, so Run refuses it.
+- **Fixed** joints let nothing move. **Revolute** joints turn about their axis; tick **Held** when a motor or brake stops them, and the results give the torque it must supply. Choose the joint's **Motor** to check that torque against it; with no rating the torque is reported as not checked, never as held. A free revolute joint with nothing else holding it lets the arm fold, so Run refuses it.
+- **Adjust angle…** on a held joint's page turns the members beyond it: the slider and number only preview the angle, and **Save angle** keeps it. Cancelling, leaving the joint or pressing Run keeps the saved angle. During a run the joint is locked at its saved angle, so loads can't turn it.
+- The payload's position is in the axes of the member that carries it (**Carried by**), so it moves with that member.
 - **Assembly** in the tree lists the checks before a run: disconnected members, joints that join nothing, bad material values, a missing or extra ground support, an assembly that can fold, and bad loads. Errors stop Run; warnings, such as a joint off the metal, say what the solver will assume.
-- With more than one member, Run solves the whole assembly: each member is a beam like the single arm, and each joint is a real connection in the beam model. The results give each member's stress and safety factor, each joint's torque and force, the shoulder motor's verdict, the payload's sag and a balance check. The torque chart, heatmap, cross-section and report still cover one-member runs only.
+- With more than one member, Run solves the whole assembly: each member is a beam like the single arm, and each joint is a real connection in the beam model. The results give each member's stress and safety factor, each joint's torque and force, each motor's verdict, the payload's sag and a balance check. The stress heatmap colours every member from its own result on one shared scale. The torque chart, cross-section and report still cover one-member runs only.
 
 ## What the results mean
 

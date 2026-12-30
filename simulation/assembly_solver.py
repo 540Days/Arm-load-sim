@@ -35,7 +35,7 @@ try:
 except ImportError:
     FEModel3D = None
 
-from simulation.assembly import GROUND, Assembly, Joint, Member
+from simulation.assembly import GROUND, Assembly, Joint, Member, posed
 from simulation.engine import GRAVITY, PIECES, SOLVED_AT
 from simulation.geometry import gravity_in_arm
 from simulation.materials import MATERIALS
@@ -104,6 +104,11 @@ class AssemblyResult:
     def joint_torque(self, joint_id: str, angle_deg: float) -> float:
         """Torque about the joint's own axis, in N.m. For a held joint, what its motor must give."""
         return float(self.joint_load(joint_id, angle_deg)[3:] @ self.assembly.joint(joint_id).unit_axis())
+
+    def load_place(self, load_id: str) -> np.ndarray:
+        """Where a load is, in assembly axes, with the joints at their saved angles."""
+        load = self.assembly.load(load_id)
+        return self.assembly.member(load.member).to_assembly(load.position)
 
     def deflection(self, load_id: str, angle_deg: float) -> float:
         """How far a load sinks along gravity at this angle, in metres."""
@@ -196,7 +201,7 @@ class _Builder:
         for joint in self.assembly.joints_on(member.id):
             marks.append(member.to_member(joint.position)[1])
         for load in self.assembly.loads_on(member.id):
-            marks.append(member.to_member(load.position)[1])
+            marks.append(load.position[1])
         stations = _stations(marks, length)
         self.stations[member.id] = stations
 
@@ -270,7 +275,7 @@ class _Builder:
         members = {m.id: self.add_member(m) for m in self.assembly.members}
         hinges = {j.id: self.add_joint(j) for j in self.assembly.joints}
         # A load acts at the beam point it is nearest, turned by how far it sits off it.
-        loads = {load.id: self.attach(load.member, np.asarray(load.position, dtype=float), load.id)
+        loads = {load.id: self.attach(load.member, self.assembly.member(load.member).to_assembly(load.position), load.id)
                  for load in self.assembly.loads}
         for case in SOLVED_AT:
             self.model.add_load_combo(case, {case: 1.0})
@@ -279,12 +284,14 @@ class _Builder:
 
 
 def solve_assembly(assembly: Assembly) -> AssemblyResult:
-    """Check and solve an assembly, level and upright.
+    """Check and solve an assembly, level and upright, with its held joints at their saved angles.
 
-    Raises AssemblyError, with every reason, if it can't be solved.
+    The angles only place the members: every held joint is still held still. The result describes
+    the posed assembly. Raises AssemblyError, with every reason, if it can't be solved.
     """
     if FEModel3D is None:
         raise RuntimeError("PyNiteFEA is not installed.")
+    assembly = posed(assembly)
     issues = validate(assembly)
     if errors(issues):
         raise AssemblyError(errors(issues))
@@ -339,7 +346,7 @@ def solve_assembly(assembly: Assembly) -> AssemblyResult:
     # The whole assembly's balance: every weight against what the ground gives back.
     applied, reactions = np.zeros((2, 6)), np.zeros((2, 6))
     weights = list(build.weights)
-    weights += [(load.mass * GRAVITY, np.asarray(load.position, dtype=float)) for load in assembly.loads]
+    weights += [(load.mass * GRAVITY, assembly.member(load.member).to_assembly(load.position)) for load in assembly.loads]
     for i, angle in enumerate(SOLVED_AT.values()):
         down = gravity_in_arm(assembly.swing_plane, angle)
         for weight, place in weights:

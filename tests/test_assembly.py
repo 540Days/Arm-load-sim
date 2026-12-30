@@ -8,7 +8,7 @@ from Pynite import FEModel3D
 
 from conftest import box
 from simulation import materials
-from simulation.assembly import FIXED, GROUND, REVOLUTE, Assembly, single_member
+from simulation.assembly import FIXED, GROUND, REVOLUTE, Assembly, posed, single_member
 from simulation.assembly_solver import AssemblyError, _roll, solve_assembly
 from simulation.engine import Inputs, analyse_pose, motor_torque, solve_beam
 from simulation.geometry import Arm, closest_on_arm, gravity_in_arm, load_arm
@@ -40,7 +40,7 @@ def cantilever_by_hand(length: float, mass: float) -> tuple[float, float]:
 def two_bars(bar: Callable[[float], Arm], kind: str, held: bool, mass: float = 0.5) -> Assembly:
     """Two 0.2 m bars end to end, joined at the middle, held at one end, carrying a mass at the other."""
     assembly = single_member(bar(0.2), "bar", (0, 0, 0), (0, 0.4, 0), mass)
-    assembly.loads[0] = assembly.update(assembly.loads[0], member="M2")
+    assembly.loads[0] = assembly.update(assembly.loads[0], member="M2", position=(0, 0.2, 0))   # M2's far end
     assembly.add_member("bar", position=(0, 0.2, 0))
     assembly.add_joint(kind, "M1", "M2", (0, 0.2, 0), held=held)
     return assembly
@@ -131,7 +131,7 @@ def test_a_loop_of_hinges_on_one_line_is_found_unstable(bar: Callable) -> None:
     """Two free hinges on the same line let the outer bar spin, though each joins it twice. Only the
     stiffness matrix shows this. On two different lines they lock it."""
     for axis_through_both, stable in ((True, False), (False, True)):
-        assembly = single_member(bar(0.3), "bar", (0, 0, 0), (0.03, 0.25, 0), 0.2)
+        assembly = single_member(bar(0.3), "bar", (0, 0, 0), (0, 0.2, 0), 0.2)
         assembly.loads[0] = assembly.update(assembly.loads[0], member="M2")
         assembly.add_member("bar", position=(0.03, 0.05, 0))
         axis = (0, 1, 0) if axis_through_both else (0, 0, 1)
@@ -162,11 +162,9 @@ def robot_arm(arm: Arm, elbow_held: bool = True) -> Assembly:
     assembly.add_member("arm", position=(0.0, length - 0.02, 0.014), rotation=(0, 0, -40))
     upper = assembly.member("M2")
     assembly.add_member("arm", position=upper.to_assembly([0, length - 0.02, 0.014]), rotation=(0, 0, -100))
-    hand = assembly.member("M3")
     assembly.add_joint(REVOLUTE, "M1", "M2", (0, length - 0.01, 0.007), held=elbow_held, name="Elbow")
     assembly.add_joint(REVOLUTE, "M2", "M3", upper.to_assembly([0, length - 0.01, 0.007]), held=True, name="Wrist")
-    assembly.loads[0] = assembly.update(
-        assembly.loads[0], member="M3", position=hand.to_assembly(closest_on_arm(arm, [0, length, 0])))
+    assembly.loads[0] = assembly.update(assembly.loads[0], member="M3", position=closest_on_arm(arm, [0, length, 0]))
     return assembly
 
 
@@ -194,7 +192,8 @@ def test_three_member_arm_is_in_balance_and_each_motor_holds_what_is_beyond_it(a
         for joint_id, members in beyond.items():
             joint = assembly.joint(joint_id)
             place, axis = np.asarray(joint.position), joint.unit_axis()
-            items = [weights[m] for m in members] + [(payload.mass * G, np.asarray(payload.position))]
+            carried = assembly.member(payload.member).to_assembly(payload.position)
+            items = [weights[m] for m in members] + [(payload.mass * G, carried)]
             by_hand = sum(np.cross(where - place, weight * down) @ axis for weight, where in items)
             assert result.joint_torque(joint_id, angle) == pytest.approx(-by_hand, rel=1e-4, abs=1e-5), joint_id
         for member in assembly.members:
@@ -279,3 +278,61 @@ def test_pynite_turns_members_the_way_the_solver_expects() -> None:
         model.add_section("s", 1, 1, 1, 1)
         model.add_member("e", "a", "b", "m", "s", rotation=_roll(along, wanted))
         assert np.asarray(model.members["e"].T())[1, :3] == pytest.approx(wanted, abs=1e-9)
+
+
+# -------------------- Held joint angles: configuration, not freedom --------------------
+
+def test_posing_turns_only_what_lies_beyond_the_joint(arm: Arm) -> None:
+    assembly = robot_arm(arm)
+    turned = posed(assembly, {"J1": 30})
+    assert turned.member("M1") == assembly.member("M1"), "the side towards the ground stays put"
+    elbow = assembly.joint("J1")
+    for member_id in ("M2", "M3"):
+        # Each point beyond the elbow turns 30° about the elbow's axis.
+        local = np.array([0.003, 0.2, 0.004])
+        before = assembly.member(member_id).to_assembly(local) - elbow.position
+        after = turned.member(member_id).to_assembly(local) - elbow.position
+        axis = elbow.unit_axis()
+        assert after @ axis == pytest.approx(before @ axis)
+        flat_before, flat_after = before - (before @ axis) * axis, after - (after @ axis) * axis
+        angle = np.degrees(np.arctan2(np.cross(flat_before, flat_after) @ axis, flat_before @ flat_after))
+        assert angle == pytest.approx(30)
+    assert turned.joint("J2").position != pytest.approx(assembly.joint("J2").position), "the wrist goes with it"
+    assert turned.load("L1") == assembly.load("L1"), "the payload stays put on its member, which moves"
+    assert assembly.joint("J1").angle == 0, "a preview never changes the saved model"
+
+
+def test_a_held_joint_at_an_angle_solves_like_the_same_shape_built_that_way(arm: Arm) -> None:
+    """The angle only places members. Saved at 25°, the elbow is as locked as one built at 25°."""
+    angled = robot_arm(arm)
+    angled.joints[1] = angled.update(angled.joint("J1"), angle=25)
+    built = posed(angled)
+    for joint in built.joints:
+        built.update(joint, angle=0)
+    first, second = solve_assembly(angled), solve_assembly(built)
+    for angle in (0, 40, 90):
+        for joint_id in ("J0", "J1", "J2"):
+            assert first.joint_torque(joint_id, angle) == pytest.approx(second.joint_torque(joint_id, angle), rel=1e-9)
+        for member_id in ("M1", "M2", "M3"):
+            assert first.member_stress(member_id, angle) == pytest.approx(second.member_stress(member_id, angle),
+                                                                          rel=1e-9)
+
+
+@pytest.mark.parametrize("elbow", [-60, 35, 90])
+def test_turning_a_held_elbow_changes_what_each_motor_holds(arm: Arm, elbow: float) -> None:
+    assembly = robot_arm(arm)
+    assembly.joints[1] = assembly.update(assembly.joint("J1"), angle=elbow)
+    result = solve_assembly(assembly)
+    shape = result.assembly   # posed: where everything is during the run
+    own = arm["volume"] * METAL["density"] * G
+    payload = shape.load("L1")
+    carried = shape.member(payload.member).to_assembly(payload.position)
+    down = gravity_in_arm(shape.swing_plane, 0)
+    for joint_id, members in {"J1": ["M2", "M3"], "J2": ["M3"]}.items():
+        joint = shape.joint(joint_id)
+        items = [(own, shape.member(m).to_assembly(arm["centre"])) for m in members] + [(payload.mass * G, carried)]
+        by_hand = sum(np.cross(where - np.asarray(joint.position), weight * down) @ joint.unit_axis()
+                      for weight, where in items)
+        assert result.joint_torque(joint_id, 0) == pytest.approx(-by_hand, rel=1e-4, abs=1e-5)
+    assert not errors(validate(assembly)), "still held: turning it to an angle adds no freedom"
+    assert abs(result.joint_torque("J1", 0)) > 0.01, "the held elbow resists turning, and says how hard"
