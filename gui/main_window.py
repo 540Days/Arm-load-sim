@@ -356,7 +356,11 @@ class MainWindow(QMainWindow):
         self.projection_checkbox = QCheckBox("Orthographic")
         self.projection_checkbox.toggled.connect(self.viewport.set_orthographic)
         self.viewport.projection_changed.connect(self._show_projection)
-        for checkbox in (self.edges_checkbox, self.cube_checkbox, self.projection_checkbox):
+        self.guides_checkbox = QCheckBox("Grid and axes")
+        self.guides_checkbox.setToolTip("The floor grid under the swing and the X, Y, Z arrows at the pivot.")
+        self.guides_checkbox.setChecked(True)
+        self.guides_checkbox.toggled.connect(self.viewport.show_guides)
+        for checkbox in (self.edges_checkbox, self.guides_checkbox, self.cube_checkbox, self.projection_checkbox):
             checkbox.setProperty("compact", True)
             row.addWidget(checkbox)
         layout.addLayout(row)

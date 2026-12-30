@@ -51,7 +51,7 @@ The window is laid out like a small CAD program: functions along the top, the mo
 
 Only the arm, the pivot and the payload are drawn, so only they can be picked in the 3D view. The motor and the material are settings of the model, shown in grey in the tree. Hovering over a part lights it up and says what it is.
 
-In the 3D view, right-drag orbits, middle-drag pans and the wheel zooms. From the keyboard, the arrow keys turn the view and plus and minus zoom.
+In the 3D view, right-drag orbits and middle-drag pans. Scrolling down zooms in and scrolling up zooms out; on a trackpad, two fingers pan and a pinch zooms. **Grid and axes** under the view shows or hides the floor grid and the axis arrows. From the keyboard, the arrow keys turn the view and plus and minus zoom.
 
 After a run, a new motor updates the results at once, and so does letting go of the payload. Any other change marks them out of date until you press Run: the status bar says so, and the heatmap and cross-section are hidden. A run that fails keeps the last good results, marked out of date, and writes the error to the Log tab.
 

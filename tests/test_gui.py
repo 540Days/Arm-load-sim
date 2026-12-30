@@ -195,11 +195,15 @@ def test_orbit_pan_and_zoom_work_at_the_first_try(opened: MainWindow, window: Ma
     assert np.linalg.norm(np.array(camera.GetFocalPoint()) - focus) > 0.01
     assert camera_direction(window) == pytest.approx(before)
 
-    distance = camera.GetDistance()
-    for notch, closer in ((120, True), (-120, False), (-120, False)):
-        spin_wheel(view.plotter, middle, notch)
-        assert (camera.GetDistance() < distance) is closer
-        distance = camera.GetDistance()
+    # Scrolling up zooms out and scrolling down zooms in, in perspective and orthographic views.
+    for orthographic in (False, True):
+        window.projection_checkbox.setChecked(orthographic)
+        size = camera.GetParallelScale if orthographic else camera.GetDistance
+        before = size()
+        for notch, closer in ((120, False), (-120, True), (-120, True)):
+            spin_wheel(view.plotter, middle, notch)
+            assert (size() < before) is closer, (orthographic, notch)
+            before = size()
 
 
 def test_the_view_stays_level_so_down_is_always_down_on_screen(window: MainWindow) -> None:
@@ -315,6 +319,12 @@ def test_view_options(window: MainWindow) -> None:
     assert window.viewport.arm_actor.prop.show_edges, "a new arm keeps the setting"
     window.edges_checkbox.setChecked(False)
     assert not window.viewport.arm_actor.prop.show_edges
+    window.guides_checkbox.setChecked(False)
+    assert not window.viewport.grid.GetVisibility() and not window.viewport.axis_arrows["X"].GetVisibility()
+    window.import_arm(ARM_STL)
+    assert not window.viewport.grid.GetVisibility(), "a new arm keeps the setting"
+    window.guides_checkbox.setChecked(True)
+    assert window.viewport.grid.GetVisibility() and window.viewport.axis_labels["Y"].actor.GetVisibility()
     window.cube_checkbox.setChecked(False)
     assert not window.viewport.cube.isVisible()
     window.cube_checkbox.setChecked(True)
@@ -545,7 +555,7 @@ def test_everything_can_be_reached_and_used_from_the_keyboard(window: MainWindow
     always = [
         window.browse_button, window.report_button, window.run_button, window.heatmap_checkbox, window.tree,
         window.viewport.plotter, *window.view_buttons.values(), window.edges_checkbox, window.cube_checkbox,
-        window.projection_checkbox, window.model_angle.slider, *window.workflow.steps,
+        window.projection_checkbox, window.guides_checkbox, window.model_angle.slider, *window.workflow.steps,
     ]
     for part, controls in (
         ("motor", [window.motor_choice, window.cartridge_choice]),
