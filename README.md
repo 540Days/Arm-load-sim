@@ -57,6 +57,14 @@ After a run, a new motor updates the results at once, and so does letting go of 
 
 The stress heatmap, and the cross-section, colour the arm from blue (low stress) through green and yellow to red (high stress), in MPa. Stress is shown by its size, so tension and compression look the same. For safety factors the scale turns round: red is a low factor.
 
+## Several members
+
+**Add member** puts another instance of the imported STL beside the far end of the last member, joined to it by a held revolute joint (an elbow, then a wrist). The STL is read once and every member shares it; each member has its own position, rotation, material and visibility (the tick beside it in the model tree). **Add joint** adds a fixed joint between the first and last member. Select a member or joint to edit it on the right, or remove it there. Every position is in the first member's axes, the same ones the pivot and payload use, and the whole assembly swings about the shoulder pivot together.
+
+- **Fixed** joints let nothing move. **Revolute** joints turn about their axis; tick **Held** when a motor or brake stops them, and the results give the torque it must supply. A free revolute joint with nothing else holding it lets the arm fold, so Run refuses it.
+- **Assembly** in the tree lists the checks before a run: disconnected members, joints that join nothing, bad material values, a missing or extra ground support, an assembly that can fold, and bad loads. Errors stop Run; warnings, such as a joint off the metal, say what the solver will assume.
+- With more than one member, Run solves the whole assembly: each member is a beam like the single arm, and each joint is a real connection in the beam model. The results give each member's stress and safety factor, each joint's torque and force, the shoulder motor's verdict, the payload's sag and a balance check. The torque chart, heatmap, cross-section and report still cover one-member runs only.
+
 ## What the results mean
 
 | Result | Meaning |
@@ -83,7 +91,7 @@ A row can show STALL and FAIL together.
 
 - It is a simple beam model, not a full 3D stress analysis, and it hasn't been checked against a real arm.
 - Twisting, bolts, buckling, sudden knocks and motors overheating aren't included.
-- One motor drives one straight arm. There are no joints.
+- In an assembly the joints are ideal (no play, friction or bolt slip) and only the shoulder may hold it to the ground. A joint or payload off the metal is joined to it by a stiff, weightless link.
 - The model must be in millimetres or metres. One drawn in inches or centimetres is read at the wrong size, so the app points out any arm shorter than 100 mm or longer than 2 m.
 - The model should be one solid. If it has gaps, flipped faces or parts that only touch, the app says so and estimates the metal from the arm's width and depth, with a 1.0 mm wall. Separate parts side by side count as firmly joined. A break along the length stops the import.
 
@@ -94,12 +102,16 @@ A row can show STALL and FAIL together.
 | `app.py` | Start-up |
 | `simulation/geometry.py` | STL import, measuring the metal, swing planes |
 | `simulation/engine.py` | Loads, beam model, results and their rules |
+| `simulation/assembly.py` | Members, joints and loads of an assembly |
+| `simulation/validation.py` | Checks on an assembly before a run |
+| `simulation/assembly_solver.py` | Beam model of a whole assembly |
 | `simulation/motor_specs.py` | Motors and cartridges |
 | `simulation/materials.py` | Metals |
 | `gui/main_window.py` | The workspace: panels, properties, and what each control does |
 | `gui/workspace.py` | Top bar, workflow steps and model tree |
 | `gui/viewport.py`, `gui/view_cube.py` | 3D view and the cube in its corner |
 | `gui/results_table.py`, `gui/torque_chart.py` | Results table, summary and torque chart |
+| `gui/assembly_results.py` | Results of an assembly run |
 | `gui/theme.py`, `gui/icons/` | Colours and icons |
 | `visualisation/force_display.py` | Force arrow and its label |
 | `visualisation/stress_heatmap.py`, `visualisation/section_view.py` | Stress heatmap and cross-section, and their shared colour scale |

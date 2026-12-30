@@ -169,11 +169,14 @@ class Assembly:
         if geometry not in self.geometries:
             raise KeyError(f"No geometry called {geometry}")
         member_id = self.next_id("M")
+        settings = {key: _vector(value) if key in ("position", "rotation") else value for key, value in settings.items()}
         member = Member(member_id, settings.pop("name", f"Member {member_id[1:]}"), geometry, **settings)
         self.members.append(member)
         return member
 
     def add_joint(self, kind: str, member_a: str, member_b: str, position: ArrayLike, **settings: object) -> Joint:
+        if "axis" in settings:
+            settings["axis"] = _vector(settings["axis"])
         joint = Joint(self.next_id("J"), kind, member_a, member_b, _vector(position), **settings)
         self.joints.append(joint)
         return joint

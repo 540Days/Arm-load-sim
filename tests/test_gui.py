@@ -20,7 +20,7 @@ from gui.main_window import OFF_THE_ARM, MainWindow
 from gui.view_cube import CORNERS, EDGES, FACE_DIRECTIONS, FACES
 from gui.viewport import VIEWS
 from simulation import geometry
-from simulation.engine import COLUMNS, GRAVITY, payload_force
+from simulation.engine import COLUMNS, GRAVITY, motor_torque, payload_force
 from simulation.geometry import DOWN, SWING_PLANES, arm_to_room
 
 pytestmark = pytest.mark.window
@@ -45,6 +45,12 @@ def window(opened: MainWindow, monkeypatch: pytest.MonkeyPatch) -> MainWindow:
     for kind in ("warning", "information", "critical"):
         monkeypatch.setattr(QMessageBox, kind, lambda _, title, text: opened.messages.append((title, text)))
     opened.run = None
+    opened.assembly_run = None
+    if opened.assembly is not None:   # back to the one-member model
+        for member in opened.assembly.members[1:]:
+            opened.assembly.remove_member(member.id)
+        opened.assembly.update(opened.assembly.member("M1"), visible=True)
+        opened.on_assembly_changed()
     opened.results_pages.setCurrentIndex(0)
     opened.results_tabs.setCurrentIndex(0)
     opened._failed = False
@@ -811,3 +817,97 @@ def test_text_in_the_3d_view_is_light_on_dark(window: MainWindow) -> None:
     for style in (bar.GetTitleTextProperty(), bar.GetLabelTextProperty()):
         assert min(style.GetColor()) > 0.8, "the legend is near white"
     window.heatmap_checkbox.setChecked(False)
+
+
+# -------------------- Assembly of several members --------------------
+
+def add_member(window: MainWindow) -> None:
+    QTest.mouseClick(window.add_member_button, LEFT)
+    settle()
+
+
+def test_an_added_member_is_another_copy_of_the_same_mesh(window: MainWindow) -> None:
+    add_member(window)
+    assembly, view = window.assembly, window.viewport
+    assert [m.id for m in assembly.members] == ["M1", "M2"] and [j.id for j in assembly.joints] == ["J0", "J1"]
+    assert {"member:M2", "joint:J1"} <= set(window.tree.items)
+    assert window.selected == "member:M2" and window.property_pages.currentWidget() is window.pages["member"].parentWidget()
+    actor = view.member_actors["M2"]
+    assert actor.mapper.dataset is view.mesh, "one copy of the triangles, drawn twice"
+    assert np.asarray(actor.user_matrix) == pytest.approx(view.pose @ assembly.member("M2").matrix())
+
+    window.member_position[0].setValue(30)
+    assert assembly.member("M2").position[0] == pytest.approx(0.03)
+    assert np.asarray(actor.user_matrix)[:3, 3] == pytest.approx(view._to_room(assembly.member("M2").position))
+    window.member_material.setCurrentText("Mild Steel")
+    assert assembly.member("M2").material == "Mild Steel" and assembly.member("M1").material != "Mild Steel"
+
+
+def test_members_can_be_hidden_one_by_one(window: MainWindow) -> None:
+    add_member(window)
+    window.tree.items["member:M2"].setCheckState(0, Qt.CheckState.Unchecked)
+    assert not window.viewport.member_actors["M2"].GetVisibility() and window.viewport.arm_actor.GetVisibility()
+    window.tree.items["arm"].setCheckState(0, Qt.CheckState.Unchecked)
+    assert not window.viewport.arm_actor.GetVisibility()
+    window.tree.items["arm"].setCheckState(0, Qt.CheckState.Checked)
+    assert window.viewport.arm_actor.GetVisibility() and not window.viewport.member_actors["M2"].GetVisibility()
+
+
+def test_an_added_member_and_joint_can_be_picked_and_lit_up(window: MainWindow) -> None:
+    add_member(window)
+    view = window.viewport
+    view.fit()
+    view.plotter._render()
+    ratio = window.devicePixelRatioF()
+
+    def device(place: ArrayLike) -> tuple[int, int]:
+        point = spot(window, place)
+        return round(point.x() * ratio), round((view.plotter.height() - point.y()) * ratio)
+
+    member = window.assembly.member("M2")
+    middle = member.to_assembly(geometry.closest_on_arm(window.arm, [0, 0.3, 0.02]))
+    assert view.part_at(*device(view._to_room(middle))) == "member:M2"
+    assert view.part_at(*device(view._to_room(window.assembly.joint("J1").position))) == "joint:J1"
+    view.picked.emit("joint:J1")
+    assert window.selected == "joint:J1" and window.joint_values["ID"].text() == "J1"
+    assert view.joint_actors["J1"][0].prop.color == pv.Color(SELECTED["joint"])
+
+
+def test_run_solves_the_whole_assembly(window: MainWindow) -> None:
+    put_pivot_on_the_arm(window)
+    add_member(window)
+    assert window.sim_state() == mw.READY
+    window.on_run()
+    assert window.assembly_run is not None and window.run is None and window.messages == []
+    assert window.sim_state() == mw.CURRENT and window.results_pages.currentIndex() == 2
+    result = window.assembly_run.result
+    assert window.assembly_results.members.rowCount() == 2 and window.assembly_results.joints.rowCount() == 2
+    assert "Shoulder motor" in window.assembly_results.summary.text()
+    assert not window.results_tabs.isTabEnabled(window.results_tabs.indexOf(window.chart_tab))
+    # The shoulder holds both members, so it needs more torque than for the first alone.
+    one = abs(motor_torque(window.arm, window.read_inputs(), 0))
+    assert abs(result.joint_torque("J0", 0)) > one
+    window.member_rotation[2].setValue(-30)
+    assert window.sim_state() == mw.CHANGED and window.assembly_stale.isVisibleTo(window.results_pages)
+
+
+def test_an_assembly_that_would_fold_is_refused_with_the_reason(window: MainWindow) -> None:
+    add_member(window)
+    window.select("joint:J1")
+    window.joint_held.setChecked(False)
+    assert window.sim_state() == mw.INCOMPLETE
+    assert "Unstable" in window.workflow.guidance.text()
+    window.select("assembly")
+    assert "Unstable" in window.checks.text()
+    window.on_run()
+    assert window.assembly_run is None
+    assert window.messages and window.messages[-1][0] == "Assembly can't be solved" and "J1" in window.messages[-1][1]
+
+
+def test_removing_the_added_member_goes_back_to_the_one_member_model(window: MainWindow) -> None:
+    add_member(window)
+    QTest.mouseClick(window.remove_member_button, LEFT)
+    assert [m.id for m in window.assembly.members] == ["M1"] and [j.id for j in window.assembly.joints] == ["J0"]
+    assert window.selected == "assembly" and "member:M2" not in window.tree.items and not window.viewport.member_actors
+    window.on_run()
+    assert window.run is not None and window.results_tabs.isTabEnabled(window.results_tabs.indexOf(window.chart_tab))

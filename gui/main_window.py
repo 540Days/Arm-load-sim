@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
@@ -44,6 +45,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gui.assembly_results import AssemblyResults, shoulder_verdict
 from gui.results_table import ResultsTable, VerdictBox, summary_text
 from gui.theme import ATTENTION, QUIET, STATUS
 from gui.torque_chart import TorqueChart
@@ -51,17 +53,31 @@ from gui.viewport import VIEWS, Viewport
 from gui.workspace import (
     APP_NAME,
     COMPLETE,
-    IN_VIEW,
     IN_VIEW_NOTE,
+    MEMBER_NOTE,
     PENDING,
     PROGRESS,
     SETTING_NOTE,
     ModelTree,
     TopBar,
     WorkflowBar,
+    in_view,
     panel_title,
 )
 from reports.report_generator import write_report
+from simulation.assembly import (
+    FIRST_MEMBER,
+    FIXED,
+    GROUND,
+    JOINT_TYPES,
+    PAYLOAD,
+    REVOLUTE,
+    SHOULDER,
+    describe_axis,
+    shoulder_axis,
+    single_member,
+)
+from simulation.assembly_solver import AssemblyError, solve_assembly
 from simulation.engine import GRAVITY, LIMITATIONS, Inputs, assess, run_simulation, solve_beam
 from simulation.geometry import (
     CONTACT_TOLERANCE,
@@ -76,6 +92,7 @@ from simulation.geometry import (
 )
 from simulation.materials import MATERIALS
 from simulation.motor_specs import DEFAULT_MOTOR, MOTORS, Motor
+from simulation.validation import errors, validate
 from visualisation.section_view import SectionView
 from visualisation.stress_heatmap import HeatmapMode
 from visualisation.units import gpa, grams, mm, mpa, newton_metres, newtons
@@ -84,6 +101,9 @@ log = logging.getLogger(__name__)
 
 # One finished run: the arm and inputs it used, and what came out.
 Run = namedtuple("Run", "arm inputs poses assessment settings beam")
+# One finished run of an assembly of more than one member.
+AssemblyRun = namedtuple("AssemblyRun", "result settings")
+ARM_GEOMETRY = "imported STL"   # the geometry every member is an instance of
 
 SWING_ENDS = ("0° level", "90° upright")
 ROLL_ENDS = ("0°", "90° rolled")
@@ -118,7 +138,13 @@ UNITS = "Units: mm · g · N · N·m · MPa"
 
 TITLES = {
     "assembly": "Assembly", "arm": "Arm member", "pivot": "Shoulder pivot",
-    "motor": "Drive motor", "payload": "Payload", "material": "Material",
+    "motor": "Drive motor", "payload": "Payload", "material": "Material", "member": "Member", "joint": "Joint",
+}
+CONSTRAINTS = {
+    FIXED: "No movement or turning of one member against the other.",
+    REVOLUTE: "Turns freely about its axis, through its position. No other movement or turning.",
+    "held": "A revolute joint held still by its motor: no movement, and it carries torque about its axis. "
+            "The results give that torque.",
 }
 
 
@@ -203,7 +229,10 @@ class MainWindow(QMainWindow):
         self.resize(1440, 900)
 
         self.arm = None
-        self.run = None        # the last finished run
+        self.run = None        # the last finished run of one member
+        self.assembly = None   # members, joints and loads. The first member, shoulder and payload follow the controls
+        self.assembly_run = None
+        self._checked = (None, [])   # the last checks, and the assembly they were for
         self.angle = Inputs.START_ANGLE_DEG
         self.selected = "assembly"
         self._running = False
@@ -230,6 +259,7 @@ class MainWindow(QMainWindow):
 
         self.tree = ModelTree()
         self.tree.selected.connect(self.select)
+        self.tree.shown.connect(self.on_member_shown)
         self.results_tabs = self._bottom_panel()
         for corner, area in (
             (Qt.Corner.TopLeftCorner, Qt.DockWidgetArea.LeftDockWidgetArea),
@@ -290,7 +320,14 @@ class MainWindow(QMainWindow):
         self.heatmap_mode.currentIndexChanged.connect(self.on_heatmap_mode_changed)
 
         bar.add_group("File", [self.browse_button, self.report_button])
-        bar.add_group("Model", [self._tool("Arm member", "Geometry and cross-section of the arm.", show("arm"))])
+        self.add_member_button = self._tool(
+            "Add member", "Add another instance of the imported STL, joined to the last member by a held revolute joint.",
+            self.on_add_member)
+        self.add_joint_button = self._tool("Add joint", "Join the first member to the last one.", self.on_add_joint)
+        bar.add_group("Model", [
+            self._tool("Arm member", "Geometry and cross-section of the arm.", show("arm")),
+            self.add_member_button, self.add_joint_button,
+        ])
         bar.add_group("Material", [self._tool("Material", "The metal or plastic of the arm.", show("material"))])
         bar.add_group("Loads", [self._tool("Payload", "Mass and position of the payload.", show("payload"))])
         bar.add_group("Constraints", [
@@ -389,6 +426,17 @@ class MainWindow(QMainWindow):
         self.arm_info.setWordWrap(True)
         form.addRow(self.arm_info)
         page.addWidget(box)
+        box, form = _section("Assembly")
+        self.assembly_values = {
+            name: self._info(form, name) for name in ("Members", "Joints", "Loads", "Held to the ground by", "Swings")
+        }
+        page.addWidget(box)
+        box, form = _section("Checks before a run")
+        self.checks = QLabel("No arm imported yet.")
+        self.checks.setWordWrap(True)
+        self.checks.setTextFormat(Qt.TextFormat.RichText)
+        form.addRow(self.checks)
+        page.addWidget(box)
         box, form = _section("Analysis settings (fixed)")
         for label, value in (
             ("Arm sweep", f"{Inputs.START_ANGLE_DEG}° to {Inputs.END_ANGLE_DEG}°"),
@@ -409,6 +457,11 @@ class MainWindow(QMainWindow):
 
         # Arm member: what was read from the STL.
         page = self._page("arm", IN_VIEW_NOTE)
+        box, form = _section("Member")
+        self._info(form, "ID").setText(FIRST_MEMBER)
+        self._info(form, "Placed").setText(
+            f"At the assembly origin {_note('other members and joints are placed in its axes')}")
+        page.addWidget(box)
         box, form = _section("Geometry")
         self.arm_values = {
             name: self._info(form, name)
@@ -427,9 +480,17 @@ class MainWindow(QMainWindow):
         _add_row(form, "Material", self.arm_material)
         self.arm_values["Yield strength"] = self._info(form, "Yield strength")
         page.addWidget(box)
+        box, form = _section("Joints and loads")
+        self.arm_links = {name: self._info(form, name) for name in ("Joints", "Loads")}
+        page.addWidget(box)
 
         # Shoulder pivot.
         page = self._page("pivot", IN_VIEW_NOTE)
+        box, form = _section("Joint")
+        for label, value in (("ID", SHOULDER), ("Type", "Revolute, held by the drive motor"),
+                             ("Joins", f"Ground ↔ {FIRST_MEMBER}"), ("Constraints", CONSTRAINTS["held"])):
+            self._info(form, label).setText(value)
+        page.addWidget(box)
         box, form = _section("Position")
         self.pivot_boxes = [self._number(form, f"Pivot {axis}", " mm", low=-100000) for axis in "XYZ"]
         self.pivot_contact = self._info(form, "Contact")
@@ -473,6 +534,7 @@ class MainWindow(QMainWindow):
         box, form = _section("Position")
         self.payload_boxes = [self._number(form, f"Payload {axis}", " mm", low=-100000) for axis in "XYZ"]
         self.payload_contact = self._info(form, "Contact")
+        self.payload_member = self._choice(form, "Carried by", [FIRST_MEMBER])
         page.addWidget(box)
 
         # Material.
@@ -488,6 +550,9 @@ class MainWindow(QMainWindow):
         }
         page.addWidget(box)
 
+        self._build_member_page()
+        self._build_joint_page()
+
         for page in self.pages.values():
             page.addStretch()
         scroll = QScrollArea()
@@ -501,9 +566,80 @@ class MainWindow(QMainWindow):
         self.cartridge_choice.currentIndexChanged.connect(self.on_motor_changed)
         self.plane_choice.currentIndexChanged.connect(self.on_plane_changed)
         self.material_choice.currentIndexChanged.connect(self.on_inputs_changed)
+        self.payload_member.currentIndexChanged.connect(self.on_payload_member_changed)
         self.load_box.valueChanged.connect(self.on_inputs_changed)
         for number in (*self.pivot_boxes, *self.payload_boxes):
             number.valueChanged.connect(self.on_inputs_changed)
+
+    def _build_member_page(self) -> None:
+        """One page for whichever added member is selected."""
+        page = self._page("member", MEMBER_NOTE)
+        box, form = _section("Member")
+        self.member_values = {"ID": self._info(form, "ID")}
+        self.member_name = QLineEdit()
+        _add_row(form, "Name", self.member_name)
+        for name in ("Geometry", "Length", "Cross-section"):
+            self.member_values[name] = self._info(form, name)
+        page.addWidget(box)
+        box, form = _section("Position and rotation")
+        box.setToolTip("In the first member's axes, the same as the pivot and payload. Rotation turns about X, then Y, then Z.")
+        self.member_position = [self._number(form, f"Position {axis}", " mm", low=-100000) for axis in "XYZ"]
+        self.member_rotation = [self._number(form, f"Rotation {axis}", "°", low=-360, high=360, step=5) for axis in "XYZ"]
+        page.addWidget(box)
+        box, form = _section("Material")
+        self.member_material = self._choice(form, "Material", MATERIALS)
+        self.member_values["Yield strength"] = self._info(form, "Yield strength")
+        page.addWidget(box)
+        box, form = _section("Joints and loads")
+        for name in ("Joints", "Loads"):
+            self.member_values[name] = self._info(form, name)
+        self.remove_member_button = QPushButton("Remove member")
+        self.remove_member_button.setToolTip("Remove this member, with its joints and loads.")
+        self.remove_member_button.clicked.connect(self.on_remove_member)
+        form.addRow(self.remove_member_button)
+        page.addWidget(box)
+
+        self.member_name.editingFinished.connect(self.on_member_edited)
+        self.member_material.currentIndexChanged.connect(self.on_member_edited)
+        for number in (*self.member_position, *self.member_rotation):
+            number.valueChanged.connect(self.on_member_edited)
+
+    def _build_joint_page(self) -> None:
+        """One page for whichever added joint is selected."""
+        page = self._page("joint", "A joint between two members. You can also pick it in the 3D view.")
+        box, form = _section("Joint")
+        self.joint_values = {"ID": self._info(form, "ID")}
+        self.joint_name = QLineEdit()
+        _add_row(form, "Name", self.joint_name)
+        self.joint_kind = self._choice(form, "Type")
+        for kind, label in JOINT_TYPES.items():
+            self.joint_kind.addItem(label, kind)
+        self.joint_sides = [self._choice(form, f"Member {side}") for side in "AB"]
+        self.joint_held = QCheckBox("Held still by a motor or brake")
+        self.joint_held.setToolTip("A held revolute joint carries torque about its axis. Free, it carries none.")
+        _add_row(form, "Held", self.joint_held)
+        page.addWidget(box)
+        box, form = _section("Position and axis")
+        box.setToolTip("In the first member's axes, the same as the pivot and payload.")
+        self.joint_position = [self._number(form, f"Position {axis}", " mm", low=-100000) for axis in "XYZ"]
+        self.joint_axis = [self._number(form, f"Axis {axis}", "", low=-1, high=1, step=0.1) for axis in "XYZ"]
+        for number in self.joint_axis:
+            number.setDecimals(3)
+        page.addWidget(box)
+        box, form = _section("Constraints")
+        self.joint_values["Constraints"] = self._info(form, "Constraints")
+        self.joint_values["Contact"] = self._info(form, "Contact")
+        self.remove_joint_button = QPushButton("Remove joint")
+        self.remove_joint_button.clicked.connect(self.on_remove_joint)
+        form.addRow(self.remove_joint_button)
+        page.addWidget(box)
+
+        self.joint_name.editingFinished.connect(self.on_joint_edited)
+        for control in (self.joint_kind, *self.joint_sides):
+            control.currentIndexChanged.connect(self.on_joint_edited)
+        self.joint_held.toggled.connect(self.on_joint_edited)
+        for number in (*self.joint_position, *self.joint_axis):
+            number.valueChanged.connect(self.on_joint_edited)
 
     def _page(self, key: str, note: str) -> QVBoxLayout:
         page = QWidget()
@@ -572,9 +708,20 @@ class MainWindow(QMainWindow):
         nothing = QLabel("No results yet. Import an arm, then press Run.")
         nothing.setProperty("quiet", True)
         nothing.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.assembly_results = AssemblyResults()
+        self.assembly_stale = QLabel(OUT_OF_DATE)
+        self.assembly_stale.setObjectName("outOfDate")
+        self.assembly_stale.hide()
+        assembly_page = QWidget()
+        column = QVBoxLayout(assembly_page)
+        column.setContentsMargins(10, 8, 10, 0)
+        column.addWidget(self.assembly_stale)
+        column.addWidget(self.assembly_results, 1)
+
         self.results_pages = QStackedWidget()
         self.results_pages.addWidget(nothing)
         self.results_pages.addWidget(results)
+        self.results_pages.addWidget(assembly_page)
 
         chart_tab = QWidget()
         inside = QVBoxLayout(chart_tab)
@@ -631,10 +778,17 @@ class MainWindow(QMainWindow):
 
     def select(self, key: str) -> None:
         """Show this part's properties, and mark it in the tree and the 3D view."""
+        if key not in self.tree.items:
+            key = "assembly"
         self.selected = key
         self.tree.select(key)
-        self.property_pages.setCurrentWidget(self.pages[key].parentWidget())
-        self.viewport.set_selected(key if key in IN_VIEW else None)
+        page, _, part = key.partition(":")
+        if page == "member":
+            self._show_member(part)
+        elif page == "joint":
+            self._show_joint(part)
+        self.property_pages.setCurrentWidget(self.pages[page].parentWidget())
+        self.viewport.set_selected(key if in_view(key) else None)
 
     def _picked(self, key: str | None) -> None:
         """A click in the 3D view: on a part selects it, anywhere else selects nothing."""
@@ -678,10 +832,27 @@ class MainWindow(QMainWindow):
         return (
             id(self.arm), self.load_box.value(), self.material_choice.currentText(), self.plane_choice.currentData(),
             *(box.value() for box in (*self.pivot_boxes, *self.payload_boxes)),
+            self.assembly.signature() if self.assembly else None,
         )
 
     def results_are_current(self) -> bool:
         return self.run is not None and self.run.settings == self._settings()
+
+    def assembly_results_are_current(self) -> bool:
+        return self.assembly_run is not None and self.assembly_run.settings == self._settings()
+
+    def has_assembly(self) -> bool:
+        """True with more than one member: then Run solves the whole assembly."""
+        return self.assembly is not None and len(self.assembly.members) > 1
+
+    def issues(self) -> list:
+        """The checks before a run, done again only when the assembly changes."""
+        if self.assembly is None:
+            return []
+        signature = self.assembly.signature()
+        if self._checked[0] != signature:
+            self._checked = (signature, validate(self.assembly))
+        return self._checked[1]
 
     # -------------------- Where things stand --------------------
 
@@ -692,6 +863,12 @@ class MainWindow(QMainWindow):
             return RUNNING
         if self._failed:
             return FAILED
+        if self.has_assembly():
+            if errors(self.issues()):
+                return INCOMPLETE
+            if self.assembly_run is None:
+                return READY
+            return CURRENT if self.assembly_results_are_current() else CHANGED
         if min(self._gaps) > CONTACT_TOLERANCE:
             return INCOMPLETE
         if self.run is None:
@@ -706,9 +883,12 @@ class MainWindow(QMainWindow):
         self.state_label.setAccessibleName(state)
         self.model_label.setText(f"Model: {self.arm['stl_path'].name}" if self.arm else "Model: none")
 
-        configured = self.arm is not None and min(self._gaps) <= CONTACT_TOLERANCE
+        multi = self.has_assembly()
+        problems = errors(self.issues()) if multi else []
+        configured = self.arm is not None and (not problems if multi else min(self._gaps) <= CONTACT_TOLERANCE)
         current = state == CURRENT
-        stale_note = "The last results don't match the current settings." if self.run else "Not run yet."
+        ran = self.assembly_run if multi else self.run
+        stale_note = "The last results don't match the current settings." if ran else "Not run yet."
         if state == FAILED:
             stale_note = "The last run failed. See the Log tab."
         self.workflow.show_states(
@@ -720,17 +900,29 @@ class MainWindow(QMainWindow):
             ],
             [
                 f"Loaded {self.arm['stl_path'].name}." if self.arm else "Import an STL file of the arm.",
-                "The pivot or the payload touches the arm." if configured
+                ("The assembly passes the checks before a run." if multi else "The pivot or the payload touches the arm.")
+                if configured else "Fix the problems listed under Assembly." if multi
                 else "Move the pivot or the payload onto the arm." if self.arm else "Import an arm first.",
                 "The results match the current settings." if current else stale_note,
                 "Results are available below." if current
-                else "Showing out-of-date results." if self.run else "No results yet.",
+                else "Showing out-of-date results." if ran else "No results yet.",
             ],
         )
         hint = GUIDANCE[state]
+        if state == INCOMPLETE and multi:
+            hint = f"Fix the assembly before a run: {problems[0].message} Select Assembly in the tree for every check."
         if state == FAILED and self.run is not None:
             hint += " The earlier results are kept, marked out of date."
         self.workflow.guidance.setText(hint)
+
+        # The single-member views don't describe an assembly, so they are only offered for one member.
+        for tab in (self.chart_tab, self.section_view):
+            self.results_tabs.setTabEnabled(self.results_tabs.indexOf(tab), not multi)
+        self.assembly_stale.setVisible(multi and self.assembly_run is not None and not current)
+        if multi and self.assembly_run is not None:
+            self.results_pages.setCurrentIndex(2)
+        elif self.results_pages.currentIndex() == 2:
+            self.results_pages.setCurrentIndex(1 if self.run is not None else 0)
 
         if self.run is not None and not self.results_are_current():
             self.out_of_date.setText(
@@ -758,6 +950,7 @@ class MainWindow(QMainWindow):
     def on_motor_changed(self) -> None:
         """The beam sums don't depend on the motor, so results update at once."""
         self._show_motor()
+        self._show_assembly_results()
         if self.run is None:
             return
         inputs = copy.copy(self.run.inputs)
@@ -804,11 +997,16 @@ class MainWindow(QMainWindow):
 
         self.arm = arm
         self._failed = False
+        if self.assembly is None:
+            self.assembly = single_member(arm, ARM_GEOMETRY, (0, 0, 0), (0, arm["arm_length"], 0), Inputs.LOAD_MASS)
+        else:
+            self.assembly.geometries[ARM_GEOMETRY] = arm   # every member becomes an instance of the new model
+        self.viewport.show_assembly(self.assembly)
         self.arm_info.setText("\n".join([arm["stl_path"].name, *describe_arm(arm)]))
         self.arm_info.setToolTip(arm["stl_path"].name)
         self.model_angle.setEnabled(True)
         self.section_view.set_arm(arm)
-        self.tree.set_text("arm", f"Arm member · {arm['stl_path'].stem}")
+        self.tree.set_text("arm", f"{FIRST_MEMBER} · Arm member · {arm['stl_path'].stem}")
 
         # The payload starts on the metal at the end of the arm. The middle of the end can be
         # in the open side of a C-channel, which isn't on the arm.
@@ -863,6 +1061,7 @@ class MainWindow(QMainWindow):
     def on_inputs_changed(self) -> None:
         """Redraw the arm, and mark the results if they no longer match."""
         inputs = self.read_inputs()
+        self._sync_assembly(inputs)
         self.viewport.show_setup(inputs, self.angle)
         stale = self.run is not None and not self.results_are_current()
         self._failed = False
@@ -873,6 +1072,7 @@ class MainWindow(QMainWindow):
         self._show_contact(inputs)
         self.payload_weight.setText(f"{newtons(inputs.load_mass * GRAVITY)}, straight down")
         self.pivot_axis.setText(f"{PIVOT_AXIS[inputs.swing_plane]} axis, through the pivot")
+        self._show_assembly()
 
         self.out_of_date.setVisible(stale)
         self.heatmap_mode.setEnabled(self.heatmap_checkbox.isChecked() and self.run is not None and not stale)
@@ -909,7 +1109,8 @@ class MainWindow(QMainWindow):
         else:
             self.viewport.hide_heatmap()
             if checked:
-                self.say("The heatmap shows once there are up-to-date results. Press Run.")
+                self.say("The heatmap covers one-member runs only." if self.has_assembly()
+                         else "The heatmap shows once there are up-to-date results. Press Run.")
 
     def on_heatmap_mode_changed(self) -> None:
         """Switch between stress and safety-factor colouring."""
@@ -939,7 +1140,10 @@ class MainWindow(QMainWindow):
 
     def on_payload_dropped(self) -> None:
         """Letting go of the sphere runs again, if there are results to refresh."""
-        if self.run is not None and not self.results_are_current():
+        if self.has_assembly():
+            if self.assembly_run is not None and not self.assembly_results_are_current():
+                self.on_run()
+        elif self.run is not None and not self.results_are_current():
             self.on_run()
 
     # -------------------- Arm angle --------------------
@@ -951,6 +1155,7 @@ class MainWindow(QMainWindow):
         self.results_angle.set_angle(angle)
         if self.arm is not None:
             self.viewport.show_setup(self.read_inputs(), angle)
+        self._show_assembly_results()
         if self.run is not None:
             self.chart.show_angle(angle)
             self.table.light_up(self.run.assessment.row_for(angle))
@@ -974,6 +1179,9 @@ class MainWindow(QMainWindow):
     def on_run(self) -> None:
         if self.arm is None:
             QMessageBox.warning(self, "No arm imported", "Please import an STL file before running the simulation.")
+            return
+        if self.has_assembly():
+            self._run_assembly()
             return
         inputs = self.read_inputs()
         if not any(touches_arm(self.arm, place) for place in (inputs.pivot_position, inputs.payload_on(self.arm))):
@@ -1033,9 +1241,253 @@ class MainWindow(QMainWindow):
         self.out_of_date.setVisible(not self.results_are_current())
         self.results_pages.setCurrentIndex(1)
 
+    # -------------------- Assembly --------------------
+
+    def _sync_assembly(self, inputs: Inputs) -> None:
+        """The first member, the shoulder and the payload follow their controls."""
+        assembly = self.assembly
+        if assembly is None or self.arm is None:
+            return
+        assembly.swing_plane = inputs.swing_plane
+        assembly.update(assembly.member(FIRST_MEMBER), material=inputs.material_name)
+        assembly.update(assembly.joint(SHOULDER), position=inputs.pivot_position, axis=shoulder_axis(inputs.swing_plane))
+        assembly.update(assembly.load(PAYLOAD), position=inputs.payload_on(self.arm), mass=inputs.load_mass)
+
+    def on_assembly_changed(self) -> None:
+        """A member or joint was added, removed or edited."""
+        members = [(f"member:{m.id}", f"{m.id} · {m.name}", m.visible)
+                   for m in self.assembly.members if m.id != FIRST_MEMBER]
+        joints = [(f"joint:{j.id}", f"{j.id} · {j.name or 'Joint'} · {_joint_kind(j)}")
+                  for j in self.assembly.joints if j.id != SHOULDER]
+        self.tree.show_parts(members, joints)
+        self.tree.set_text("pivot", f"{SHOULDER} · Shoulder pivot")
+        with QSignalBlocker(self.payload_member):
+            self.payload_member.clear()
+            self.payload_member.addItems([m.id for m in self.assembly.members])
+            self.payload_member.setCurrentText(self.assembly.load(PAYLOAD).member)
+        self.payload_member.setEnabled(len(self.assembly.members) > 1)
+        self.viewport.show_assembly(self.assembly)
+        self.on_inputs_changed()
+        if self.selected not in self.tree.items:
+            self.select("assembly")
+        elif self.selected.startswith(("member:", "joint:")):
+            self.select(self.selected)
+
+    def on_add_member(self) -> None:
+        if self.arm is None:
+            self.say("Import an STL first: every member is an instance of it.")
+            return
+        assembly, depth = self.assembly, self.arm["depth"]
+        last = assembly.members[-1]
+        length = self.arm["arm_length"]
+        # Beside the last member's far end, overlapping it a little, like VEX channel bolted side by side.
+        member = assembly.add_member(
+            ARM_GEOMETRY, position=last.to_assembly([0, length - 0.02, depth]), rotation=last.rotation,
+            material=last.material)
+        joint = assembly.add_joint(
+            REVOLUTE, last.id, member.id, last.to_assembly([0, length - 0.01, depth / 2]),
+            axis=shoulder_axis(assembly.swing_plane), held=True,
+            name=("Elbow", "Wrist")[len(assembly.joints) - 1] if len(assembly.joints) < 3 else "Joint")
+        self.log(f"Added {member.id}, joined to {last.id} by {joint.id}, a held revolute joint.")
+        self.say(f"Added {member.id} and joint {joint.id}. Edit them in the properties panel.")
+        self.on_assembly_changed()
+        self.select(f"member:{member.id}")
+
+    def on_add_joint(self) -> None:
+        assembly = self.assembly
+        if assembly is None or len(assembly.members) < 2:
+            self.say("Add a member first: a joint joins two members.")
+            return
+        last = assembly.members[-1]
+        joint = assembly.add_joint(FIXED, FIRST_MEMBER, last.id, last.to_assembly([0, 0.01, 0]))
+        self.log(f"Added {joint.id}, a fixed joint between {FIRST_MEMBER} and {last.id}.")
+        self.on_assembly_changed()
+        self.select(f"joint:{joint.id}")
+
+    def on_remove_member(self) -> None:
+        member_id = self.selected.partition(":")[2]
+        self.assembly.remove_member(member_id)
+        self.log(f"Removed {member_id}, with its joints and loads.")
+        self.on_assembly_changed()
+
+    def on_remove_joint(self) -> None:
+        joint_id = self.selected.partition(":")[2]
+        self.assembly.remove_joint(joint_id)
+        self.log(f"Removed {joint_id}.")
+        self.on_assembly_changed()
+
+    def on_member_shown(self, key: str, shown: bool) -> None:
+        member_id = FIRST_MEMBER if key == "arm" else key.partition(":")[2]
+        self.assembly.update(self.assembly.member(member_id), visible=shown)
+        self.viewport.show_assembly(self.assembly)
+
+    def on_payload_member_changed(self) -> None:
+        """A new carrier takes the payload to the metal at its far end."""
+        member = self.assembly.member(self.payload_member.currentText())
+        self.assembly.update(self.assembly.load(PAYLOAD), member=member.id)
+        tip = member.to_assembly(closest_on_arm(self.arm, [0, self.arm["arm_length"], 0]))
+        self._set_payload(tip)
+        self.on_inputs_changed()
+
+    def _show_member(self, member_id: str) -> None:
+        member, arm = self.assembly.member(member_id), self.arm
+        controls = (self.member_name, self.member_material, *self.member_position, *self.member_rotation)
+        blockers = [QSignalBlocker(control) for control in controls]
+        self.member_values["ID"].setText(member.id)
+        self.member_name.setText(member.name)
+        self.member_values["Geometry"].setText(
+            f"Instance of {arm['stl_path'].name} {_note('one shared copy of the mesh')}")
+        self.member_values["Length"].setText(mm(arm["arm_length"]))
+        stiffness = arm["section"].average()
+        self.member_values["Cross-section"].setText(
+            f"{stiffness.area * 1e6:.1f} mm², I {stiffness.upright_I * 1e12:,.0f} and {stiffness.flat_I * 1e12:,.0f} mm⁴")
+        for box, value in zip(self.member_position, member.position):
+            box.setValue(value * 1000)
+        for box, value in zip(self.member_rotation, member.rotation):
+            box.setValue(value)
+        self.member_material.setCurrentText(member.material)
+        self.member_values["Yield strength"].setText(_yield_text(MATERIALS[member.material]))
+        joints, loads = self._connections(member_id)
+        self.member_values["Joints"].setText(joints)
+        self.member_values["Loads"].setText(loads)
+        del blockers
+
+    def on_member_edited(self) -> None:
+        member = self.assembly.member(self.selected.partition(":")[2])
+        self.assembly.update(
+            member, name=self.member_name.text().strip() or member.name, material=self.member_material.currentText(),
+            position=[box.value() / 1000 for box in self.member_position],
+            rotation=[box.value() for box in self.member_rotation])
+        self.on_assembly_changed()
+
+    def _show_joint(self, joint_id: str) -> None:
+        joint = self.assembly.joint(joint_id)
+        controls = (self.joint_name, self.joint_kind, *self.joint_sides, self.joint_held, *self.joint_position,
+                    *self.joint_axis)
+        blockers = [QSignalBlocker(control) for control in controls]
+        self.joint_values["ID"].setText(joint.id)
+        self.joint_name.setText(joint.name)
+        self.joint_kind.setCurrentIndex(self.joint_kind.findData(joint.kind))
+        for menu, side in zip(self.joint_sides, joint.members):
+            menu.clear()
+            menu.addItems([m.id for m in self.assembly.members])
+            menu.setCurrentText(side)
+        revolute = joint.kind == REVOLUTE
+        self.joint_held.setChecked(joint.held)
+        self.joint_held.setEnabled(revolute)
+        for box, value in zip(self.joint_position, joint.position):
+            box.setValue(value * 1000)
+        for box, value in zip(self.joint_axis, joint.axis):
+            box.setValue(value)
+            box.setEnabled(revolute)
+        rule = CONSTRAINTS["held" if revolute and joint.held else joint.kind]
+        axis = f" Axis: {describe_axis(joint.axis)}." if revolute and any(joint.axis) else ""
+        self.joint_values["Constraints"].setText(rule + axis)
+        notes = [i.message for i in self.issues() if i.subject == joint.id]
+        self.joint_values["Contact"].setText(
+            "<br>".join(f"<span style='color:{ATTENTION[1]}'>{n}</span>" for n in notes)
+            or f"<span style='color:{STATUS['Pass'][2]}'>On the metal of both members</span>")
+        del blockers
+
+    def on_joint_edited(self) -> None:
+        joint = self.assembly.joint(self.selected.partition(":")[2])
+        self.assembly.update(
+            joint, name=self.joint_name.text().strip(), kind=self.joint_kind.currentData(),
+            member_a=self.joint_sides[0].currentText(), member_b=self.joint_sides[1].currentText(),
+            held=self.joint_held.isChecked(), position=[box.value() / 1000 for box in self.joint_position],
+            axis=[box.value() for box in self.joint_axis])
+        self.on_assembly_changed()
+
+    def _connections(self, member_id: str) -> tuple[str, str]:
+        """A member's joints and loads, in words."""
+        joints = []
+        for joint in self.assembly.joints_on(member_id):
+            other = joint.member_b if joint.member_a == member_id else joint.member_a
+            joints.append(f"{joint.id} ({_joint_kind(joint).lower()}) to {'the ground' if other == GROUND else other}")
+        own = self.arm["volume"] * MATERIALS[self.assembly.member(member_id).material]["density"]
+        loads = [f"{load.id} {load.name}: {grams(load.mass)}" for load in self.assembly.loads_on(member_id)]
+        loads.append(f"Own weight: {grams(own)}, {newtons(own * GRAVITY)}")
+        return ", ".join(joints) or "None", "<br>".join(loads)
+
+    def _show_assembly(self) -> None:
+        """The assembly page: what is in the model, and the checks before a run."""
+        assembly = self.assembly
+        if assembly is None or self.arm is None:
+            return
+        values = self.assembly_values
+        values["Members"].setText(f"{len(assembly.members)} {_note('instances of one STL')}")
+        values["Joints"].setText(f"{len(assembly.joints)} {_note('including the shoulder pivot')}")
+        values["Loads"].setText(str(len(assembly.loads)))
+        values["Held to the ground by"].setText(", ".join(f"{j.id} {j.name}" for j in assembly.supports) or "Nothing")
+        values["Swings"].setText(
+            f"{plane_label(assembly.swing_plane)}, {Inputs.START_ANGLE_DEG}° to {Inputs.END_ANGLE_DEG}°, all of it together")
+        issues = self.issues()
+        colours = {True: STATUS["Fail"][2], False: ATTENTION[1]}
+        self.checks.setText(
+            "<br><br>".join(f"<span style='color:{colours[i.is_error]}'>{'Error' if i.is_error else 'Warning'}:</span> "
+                            f"{i.message}" for i in issues)
+            or f"<span style='color:{STATUS['Pass'][2]}'>No problems found.</span>")
+        joints, loads = self._connections(FIRST_MEMBER)
+        self.arm_links["Joints"].setText(joints)
+        self.arm_links["Loads"].setText(loads)
+
+    def _run_assembly(self) -> None:
+        problems = errors(self.issues())
+        if problems:
+            self._refuse_assembly(problems)
+            return
+        self._running, self._failed = True, False
+        self._refresh_state()
+        self.say("Solving the assembly…")
+        QApplication.processEvents()
+        try:
+            start = time.perf_counter()
+            result = solve_assembly(self.assembly)
+            elapsed = time.perf_counter() - start
+        except AssemblyError as error:
+            self._running = False
+            self._refuse_assembly(error.issues)
+            return
+        except Exception as error:
+            log.exception("Assembly solve failed")
+            self._running, self._failed = False, True
+            self.say("Simulation failed.")
+            self.log(f"Assembly solve failed: {error}")
+            self._refresh_state()
+            QMessageBox.critical(self, "Simulation Error", str(error))
+            return
+        self._running = False
+        self.assembly_run = AssemblyRun(result, self._settings())
+        self.viewport.hide_heatmap()
+        for issue in result.warnings:
+            self.log(f"Warning: {issue.message}")
+        self._show_assembly_results()
+        self.results_pages.setCurrentIndex(2)
+        self.show_results_panel()
+        _, words = shoulder_verdict(result, self.motor(), Inputs.GEAR_RATIO)
+        self.say(f"Solved the assembly of {len(self.assembly.members)} members in {elapsed:.2f} seconds. {words}")
+        self.log(f"Solved the assembly of {len(self.assembly.members)} members in {elapsed:.2f} s. {words}")
+        self._refresh_state()
+
+    def _refuse_assembly(self, problems: list) -> None:
+        self.say("The assembly can't be solved yet.")
+        for problem in problems:
+            self.log(f"Run refused: {problem.message}")
+        self._refresh_state()
+        QMessageBox.critical(self, "Assembly can't be solved", "\n\n".join(p.message for p in problems))
+
+    def _show_assembly_results(self) -> None:
+        if self.assembly_run is not None:
+            self.assembly_results.show_result(self.assembly_run.result, self.angle, self.motor(), Inputs.GEAR_RATIO)
+
     # -------------------- Report --------------------
 
     def on_save_report(self) -> None:
+        if self.has_assembly():
+            message = "Reports cover one-member runs only for now. The assembly's results are in the Results panel."
+            self.say(message)
+            QMessageBox.information(self, "Report", message)
+            return
         if not self.results_are_current():
             message = (
                 "There are no results to save yet. Press Run first." if self.run is None
@@ -1062,6 +1514,12 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         self.viewport.shut_down()
         event.accept()
+
+
+def _joint_kind(joint: object) -> str:
+    if joint.kind != REVOLUTE:
+        return "Fixed"
+    return "Revolute, held" if joint.held else "Revolute"
 
 
 def _note(text: str) -> str:

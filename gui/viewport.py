@@ -1,8 +1,9 @@
-"""The 3D view: the arm, its pivot line, the payload and the force arrow.
+"""The 3D view: the arm and any other members, the joints, the pivot line, the payload and the force arrow.
 
 Everything is drawn in room axes (see simulation/geometry.py), so up on the
 screen is up in the room. The model itself is never rebuilt when the arm
-swings. Only the matrix that places it changes.
+swings. Only the matrix that places it changes. Other members are instances of the same mesh: one
+copy of the triangles, drawn again with each member's own matrix.
 """
 
 import math
@@ -24,9 +25,10 @@ from vtkmodules.vtkRenderingCore import VTKIS_NONE, VTKIS_PAN, VTKIS_ROTATE
 
 from gui.theme import ACCENT, AXIS_COLOURS, WINDOW
 from gui.view_cube import FACE_DIRECTIONS, ViewCube
+from simulation.assembly import FIRST_MEMBER, REVOLUTE, SHOULDER, Assembly, describe_axis
 from simulation.engine import GRAVITY, Beam, Inputs, payload_force
 from simulation.geometry import PIVOT_AXIS, SWING_PLANES, Arm, arm_pose, plane_label, ray_intersect_arm
-from visualisation.force_display import LONGEST, ForceDisplay, Label, draw_on_top
+from visualisation.force_display import LONGEST, ForceDisplay, Label, aim, draw_on_top
 from visualisation.stress_heatmap import HeatmapMode, StressHeatmap
 from visualisation.units import grams, mpa, newtons, safety_text
 
@@ -35,9 +37,11 @@ ARM_COLOUR = "#B8C0CC"
 PAYLOAD_COLOUR = "#FF8C32"
 PIVOT_COLOUR = "#FFFFFF"
 GRID_COLOUR = "#3A404C"
+MEMBER_COLOUR = "#9AA6B6"   # added members, a little darker than the first, so it stays easy to find
+JOINT_COLOUR = "#C084FC"
 # A part under the pointer, and the selected part. The arm keeps its heatmap colours either way.
-HOVER = {"arm": "#D6DEEA", "pivot": "#9CC6FF", "payload": "#FFB070"}
-SELECTED = {"arm": "#8DB4EE", "pivot": ACCENT, "payload": ACCENT}
+HOVER = {"arm": "#D6DEEA", "pivot": "#9CC6FF", "payload": "#FFB070", "member": "#C8D2DE", "joint": "#DDB8FF"}
+SELECTED = {"arm": "#8DB4EE", "pivot": ACCENT, "payload": ACCENT, "member": "#8DB4EE", "joint": ACCENT}
 CLICK_SLOP = 4   # pixels the pointer may move between press and release and still count as a click
 
 VIEWS = {name.title(): direction for name, direction in FACE_DIRECTIONS.items()}
@@ -167,7 +171,7 @@ class MouseControls(vtkInteractorStyleTrackballCamera):
 class Viewport(QFrame):
     payload_moved = Signal(object)   # new payload place in arm axes, metres
     payload_dropped = Signal()
-    picked = Signal(object)          # "arm", "pivot", "payload", or None for empty space
+    picked = Signal(object)          # "arm", "pivot", "payload", "member:M2", "joint:J1", or None for empty space
     projection_changed = Signal(bool)   # the view switched itself to or from orthographic
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -190,6 +194,9 @@ class Viewport(QFrame):
         self._selected = None
         self._guides = True      # the floor grid and the axis arrows
         self._grid_key = None
+        self.assembly = None
+        self.member_actors = {}   # member id -> actor, for every member but the first
+        self.joint_actors = {}    # joint id -> (dot, axis line), for every joint but the shoulder
 
         self.plotter = QtInteractor(self)
         self.plotter.set_background(BACKGROUND)
@@ -290,6 +297,7 @@ class Viewport(QFrame):
             pickable=False, reset_camera=False, render=False,
         )
         self.arm, self.mesh = arm, mesh
+        self._clear_parts()
         self._heatmap = StressHeatmap(arm)
         self._heatmap_visible = False
         for marker in self._markers:
@@ -329,6 +337,7 @@ class Viewport(QFrame):
             on_pivot_line = name == PIVOT_AXIS[inputs.swing_plane]
             self.axis_labels[name].put(tip, (0, 13 * ratio if on_pivot_line else 0))
 
+        self._place_parts()
         self._place_grid()
         self.hint.setText(ROLL_HINT if PIVOT_AXIS[inputs.swing_plane] == "Y" else HINT)
         if self._heatmap_visible:
@@ -375,6 +384,78 @@ class Viewport(QFrame):
         self._peak_label.SetVisibility(False)
         self._heatmap_visible = False
         self.draw()
+
+    # -------------------- Other members and joints --------------------
+
+    def show_assembly(self, assembly: Assembly) -> None:
+        """Draw every member after the first, and every joint after the shoulder, as the assembly says."""
+        self.assembly = assembly
+        if self.arm is None:
+            return
+        members = {m.id: m for m in assembly.members if m.id != FIRST_MEMBER}
+        joints = {j.id: j for j in assembly.joints if j.id != SHOULDER}
+        for member_id in set(self.member_actors) - set(members):
+            self.plotter.remove_actor(self.member_actors.pop(member_id), reset_camera=False, render=False)
+        for joint_id in set(self.joint_actors) - set(joints):
+            for actor in self.joint_actors.pop(joint_id):
+                self.plotter.remove_actor(actor, reset_camera=False, render=False)
+        for member_id in members:
+            if member_id not in self.member_actors:
+                # The same triangles as the first member, with a mapper of its own that never shows the heatmap.
+                mapper = pv.DataSetMapper(self.mesh)
+                mapper.scalar_visibility = False
+                actor = pv.Actor(mapper=mapper)
+                actor.prop.color = MEMBER_COLOUR
+                actor.prop.ambient, actor.prop.diffuse, actor.prop.specular = 0.25, 0.72, 0.05
+                actor.prop.interpolation = "phong"
+                actor.prop.show_edges = self._edges
+                actor.SetPickable(False)
+                self.plotter.add_actor(actor, reset_camera=False, render=False, pickable=False)
+                self.member_actors[member_id] = actor
+        options = {"pickable": False, "reset_camera": False, "render": False}
+        for joint_id in joints:
+            if joint_id not in self.joint_actors:
+                dot = self.plotter.add_mesh(pv.Sphere(radius=1, theta_resolution=16, phi_resolution=16),
+                                            color=JOINT_COLOUR, smooth_shading=True, ambient=0.4, **options)
+                line = self.plotter.add_mesh(pv.Line((0, 0, -1), (0, 0, 1)), color=JOINT_COLOUR,
+                                             line_width=2 * self.devicePixelRatioF(), lighting=False, **options)
+                for actor in (dot, line):
+                    draw_on_top(actor)
+                self.joint_actors[joint_id] = (dot, line)
+        self.arm_actor.SetVisibility(assembly.member(FIRST_MEMBER).visible if assembly.has_member(FIRST_MEMBER) else True)
+        self._place_parts()
+        self._paint_parts()
+        self.draw()
+
+    def _clear_parts(self) -> None:
+        for actor in [*self.member_actors.values(), *(a for pair in self.joint_actors.values() for a in pair)]:
+            self.plotter.remove_actor(actor, reset_camera=False, render=False)
+        self.member_actors, self.joint_actors = {}, {}
+
+    def _place_parts(self) -> None:
+        """Put the other members and the joint markers where the assembly says, swung with the arm."""
+        if self.assembly is None or self.arm is None:
+            return
+        for member_id, actor in self.member_actors.items():
+            member = self.assembly.member(member_id)
+            actor.user_matrix = self.pose @ member.matrix()
+            actor.SetVisibility(member.visible)
+        size = self._marker(0.013, 0.015)
+        for joint_id, (dot, line) in self.joint_actors.items():
+            joint = self.assembly.joint(joint_id)
+            place = self._to_room(joint.position)
+            dot.user_matrix = placed(np.eye(3) * size, place)
+            line.SetVisibility(joint.kind == REVOLUTE)
+            if joint.kind == REVOLUTE and np.linalg.norm(joint.axis) > 0:
+                axis = self.pose[:3, :3] @ joint.unit_axis()
+                line.user_matrix = placed(aim(axis)[:, [1, 2, 0]] * 0.06 * self.arm["arm_length"], place)
+
+    def _member_boxes(self, pose: np.ndarray) -> list[np.ndarray]:
+        """The corners of each drawn added member, placed in the room with this pose."""
+        if self.assembly is None:
+            return []
+        return [self._box_points() @ (pose[:3, :3] @ m.turn).T + pose[:3, :3] @ m.position + pose[:3, 3]
+                for m in self.assembly.members if m.id in self.member_actors and m.visible]
 
     def _update_peak_marker(self) -> None:
         """Place the red sphere and label at the current peak-stress vertex."""
@@ -474,11 +555,25 @@ class Viewport(QFrame):
         spot, edge = (self.pixel(p) for p in (pivot, side))
         if math.dist(spot, (x, y)) <= max(math.dist(spot, edge), 10 * self.devicePixelRatioF()):
             return "pivot"
+        for joint_id in self.joint_actors:
+            spot = self.pixel(self._to_room(self.assembly.joint(joint_id).position))
+            if math.dist(spot, (x, y)) <= 10 * self.devicePixelRatioF():
+                return f"joint:{joint_id}"
+        # The nearest member along the line of sight.
         start, direction = self._sight_line(x, y)
         turn, shift = self.pose[:3, :3], self.pose[:3, 3]
-        if ray_intersect_arm(self.arm, turn.T @ (start - shift), turn.T @ direction) is not None:
-            return "arm"
-        return None
+        start, direction = turn.T @ (start - shift), turn.T @ direction   # in assembly axes
+        hits = []
+        if self.arm_actor.GetVisibility():
+            hits.append((ray_intersect_arm(self.arm, start, direction), np.eye(3), np.zeros(3), "arm"))
+        for member_id in self.member_actors:
+            member = self.assembly.member(member_id)
+            if member.visible:
+                spin = member.turn
+                hit = ray_intersect_arm(self.arm, spin.T @ (start - member.position), spin.T @ direction)
+                hits.append((hit, spin, np.asarray(member.position), f"member:{member_id}"))
+        hits = [(np.linalg.norm(spin @ hit + offset - start), key) for hit, spin, offset, key in hits if hit is not None]
+        return min(hits)[1] if hits else None
 
     def hover_at(self, x: int, y: int) -> None:
         """Light up the part under the pointer and say what it is."""
@@ -502,8 +597,18 @@ class Viewport(QFrame):
     def _describe(self, part: str) -> str:
         inputs, arm = self._inputs, self.arm
         if part == "arm":
-            body = f"{arm['arm_length'] * 1000:.1f} mm long · {inputs.material_name}"
+            body = f"M1 · {arm['arm_length'] * 1000:.1f} mm long · {inputs.material_name}"
             title = "Arm member"
+        elif part.startswith("member:"):
+            member = self.assembly.member(part.split(":")[1])
+            body = f"{member.id} · {arm['arm_length'] * 1000:.1f} mm long · {member.material}"
+            title = member.name
+        elif part.startswith("joint:"):
+            joint = self.assembly.joint(part.split(":")[1])
+            kind = ("held revolute" if joint.held else "revolute") if joint.kind == REVOLUTE else "fixed"
+            axis = f", turns on {describe_axis(joint.axis)}" if joint.kind == REVOLUTE else ""
+            body = f"{joint.id} · {kind}{axis}<br>Joins {joint.member_a} and {joint.member_b}"
+            title = joint.name or f"Joint {joint.id}"
         elif part == "pivot":
             x, y, z = inputs.pivot_position * 1000
             body = f"X {x:.1f}  Y {y:.1f}  Z {z:.1f} mm<br>Swings in {plane_label(inputs.swing_plane)}"
@@ -519,12 +624,15 @@ class Viewport(QFrame):
         """Colour each part as plain, under the pointer, or selected."""
         if self.arm_actor is None:
             return
-        for part, actor, plain in (
-            ("arm", self.arm_actor, ARM_COLOUR),
-            ("pivot", self.pivot_dot, PIVOT_COLOUR),
-            ("payload", self.payload, PAYLOAD_COLOUR),
-        ):
-            actor.prop.color = SELECTED[part] if part == self._selected else HOVER[part] if part == self._hover else plain
+        parts = [
+            ("arm", "arm", self.arm_actor, ARM_COLOUR),
+            ("pivot", "pivot", self.pivot_dot, PIVOT_COLOUR),
+            ("payload", "payload", self.payload, PAYLOAD_COLOUR),
+        ]
+        parts += [(f"member:{i}", "member", actor, MEMBER_COLOUR) for i, actor in self.member_actors.items()]
+        parts += [(f"joint:{i}", "joint", actor, JOINT_COLOUR) for i, pair in self.joint_actors.items() for actor in pair]
+        for key, kind, actor, plain in parts:
+            actor.prop.color = SELECTED[kind] if key == self._selected else HOVER[kind] if key == self._hover else plain
 
     # -------------------- Dragging the payload --------------------
 
@@ -604,12 +712,14 @@ class Viewport(QFrame):
         length, box, inputs = self.arm["arm_length"], self._box_points(), self._inputs
         if not whole_swing:
             pivot = self._to_room(inputs.pivot_position)
-            return np.array([*(box @ self.pose[:3, :3].T + self.pose[:3, 3]), self.payload_place, self.force.end, pivot])
+            return np.array([*(box @ self.pose[:3, :3].T + self.pose[:3, 3]), *np.reshape(self._member_boxes(self.pose),
+                             (-1, 3)), self.payload_place, self.force.end, pivot])
         points = list(self._pivot_line_ends())
         for angle in range(0, 91, 5):
             pose = arm_pose(inputs.swing_plane, angle, inputs.pivot_position)
             payload = pose[:3, :3] @ inputs.payload_on(self.arm) + pose[:3, 3]
-            points += [*(box @ pose[:3, :3].T + pose[:3, 3]), payload, payload - [0, LONGEST * length, 0]]
+            points += [*(box @ pose[:3, :3].T + pose[:3, 3]), *np.reshape(self._member_boxes(pose), (-1, 3)),
+                       payload, payload - [0, LONGEST * length, 0]]
         return np.array(points)
 
     def _framing(self, axes: np.ndarray, points: np.ndarray) -> tuple[np.ndarray, float, float]:
@@ -794,7 +904,8 @@ class Viewport(QFrame):
     def show_edges(self, on: bool) -> None:
         self._edges = on
         if self.arm_actor is not None:
-            self.arm_actor.prop.show_edges = on
+            for actor in (self.arm_actor, *self.member_actors.values()):
+                actor.prop.show_edges = on
             self.draw()
 
     def show_guides(self, on: bool) -> None:

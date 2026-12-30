@@ -109,15 +109,23 @@ class WorkflowBar(QFrame):
 # -------------------- Model tree --------------------
 
 # Parts drawn in the 3D view can be picked there too. The rest are settings of the model.
+# Added members and joints are keyed "member:M2" and "joint:J1".
 IN_VIEW = {"arm", "pivot", "payload"}
 IN_VIEW_NOTE = "A part of the model. You can also pick it in the 3D view."
 SETTING_NOTE = "A setting of the model, not a separate part of the STL, so it isn't drawn in the 3D view."
+MEMBER_NOTE = "A member: another instance of the imported STL. Untick it to hide it in the 3D view."
+SHOWN = Qt.ItemDataRole.UserRole + 1   # the last tick a member's item had
+
+
+def in_view(key: str) -> bool:
+    return key in IN_VIEW or key.startswith(("member:", "joint:"))
 
 
 class ModelTree(QTreeWidget):
-    """Assembly > arm member, the pivot and its motor, the payload, and the material."""
+    """Assembly > members, joints (the shoulder pivot and its motor first), the payload, and the material."""
 
     selected = Signal(str)
+    shown = Signal(str, bool)   # a member's key, and whether it is drawn
 
     def __init__(self) -> None:
         super().__init__()
@@ -127,20 +135,23 @@ class ModelTree(QTreeWidget):
         self.items = {}
 
         root = self._item(self, "Assembly", "assembly", "The whole model and the settings that apply to all of it.")
-        self._item(root, "Arm member", "arm")
-        joints = self._group(root, "Joints")
-        pivot = self._item(joints, "Shoulder pivot", "pivot")
+        self.members = self._group(root, "Members")
+        self._item(self.members, "Arm member", "arm")
+        self._checkable(self.items["arm"])
+        self.joints = self._group(root, "Joints")
+        pivot = self._item(self.joints, "Shoulder pivot", "pivot")
         self._item(pivot, "Drive motor", "motor")
         self._item(self._group(root, "Loads"), "Payload", "payload")
         self._item(self._group(root, "Materials"), "Material", "material")
         self.expandAll()
         self.currentItemChanged.connect(self._changed)
+        self.itemChanged.connect(self._ticked)
 
     def _item(self, parent: QTreeWidget | QTreeWidgetItem, text: str, key: str, note: str = "") -> QTreeWidgetItem:
         item = QTreeWidgetItem(parent, [text])
         item.setData(0, Qt.ItemDataRole.UserRole, key)
         item.setToolTip(0, note or (IN_VIEW_NOTE if key in IN_VIEW else SETTING_NOTE))
-        if key not in IN_VIEW and key != "assembly":
+        if not in_view(key) and key != "assembly":
             item.setForeground(0, QColor(QUIET))
         self.items[key] = item
         return item
@@ -152,8 +163,47 @@ class ModelTree(QTreeWidget):
         item.setForeground(0, QColor(QUIET))
         return item
 
+    def _checkable(self, item: QTreeWidgetItem, drawn: bool = True) -> None:
+        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+        item.setCheckState(0, Qt.CheckState.Checked if drawn else Qt.CheckState.Unchecked)
+        item.setData(0, SHOWN, drawn)
+
     def set_text(self, key: str, text: str) -> None:
         self.items[key].setText(0, text)
+
+    def show_parts(self, members: list[tuple[str, str, bool]], joints: list[tuple[str, str]]) -> None:
+        """List the added members (key, text, drawn) and joints (key, text) after the first of each."""
+        current = self.currentItem()
+        current_key = current.data(0, Qt.ItemDataRole.UserRole) if current else None
+        self.blockSignals(True)
+        for group, first in ((self.members, "arm"), (self.joints, "pivot")):
+            for i in reversed(range(group.childCount())):
+                child = group.child(i)
+                key = child.data(0, Qt.ItemDataRole.UserRole)
+                if key != first:
+                    group.removeChild(child)
+                    self.items.pop(key, None)
+        for key, text, drawn in members:
+            self._checkable(self._item(self.members, text, key, MEMBER_NOTE), drawn)
+        for key, text in joints:
+            self._item(self.joints, text, key, "A joint between two members. You can also pick it in the 3D view.")
+        if current_key in self.items:
+            self.setCurrentItem(self.items[current_key])
+        self.blockSignals(False)
+
+    def set_shown(self, key: str, drawn: bool) -> None:
+        self.blockSignals(True)
+        self._checkable(self.items[key], drawn)
+        self.blockSignals(False)
+
+    def _ticked(self, item: QTreeWidgetItem, _: int) -> None:
+        """Any change to an item lands here, its text too. Only a new tick says anything."""
+        if item.data(0, SHOWN) is None:   # not a member: Qt makes every item checkable, but only members show a tick
+            return
+        drawn = item.checkState(0) == Qt.CheckState.Checked
+        if item.data(0, SHOWN) != drawn:
+            item.setData(0, SHOWN, drawn)
+            self.shown.emit(item.data(0, Qt.ItemDataRole.UserRole), drawn)
 
     def select(self, key: str) -> None:
         """Show this item as selected, without telling anyone."""
