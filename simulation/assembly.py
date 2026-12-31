@@ -19,7 +19,9 @@ once, and each member only adds where it sits and what it is made of.
 
 import math
 import warnings
+from collections import deque
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -55,10 +57,13 @@ class Member:
     material: str = DEFAULT_MATERIAL
     visible: bool = field(default=True, compare=False)   # drawing only, never changes a result
 
-    @property
+    @cached_property
     def turn(self) -> np.ndarray:
-        """The 3x3 turn from the member's own axes to assembly axes."""
-        return Rotation.from_euler("xyz", self.rotation, degrees=True).as_matrix()
+        """The 3x3 turn from the member's own axes to assembly axes. Worked out once: a member never
+        changes, it is replaced. Read-only, as it is shared by everything that asks."""
+        turn = Rotation.from_euler("xyz", self.rotation, degrees=True).as_matrix()
+        turn.flags.writeable = False
+        return turn
 
     def matrix(self) -> np.ndarray:
         """The 4x4 matrix that places the member in assembly axes."""
@@ -239,19 +244,19 @@ def _kinematic_tree(assembly: Assembly) -> tuple[dict[str, tuple[str, Joint]], d
     visited: set[str] = set()
     parent_edge: dict[str, tuple[str, Joint]] = {}
     children: dict[str, list[str]] = {}
-    roots = [GROUND, *(m.id for m in assembly.members)]
-    for root in roots:
+    member_ids = {m.id for m in assembly.members}
+    for root in (GROUND, *(m.id for m in assembly.members)):
         if root in visited:
             continue
         visited.add(root)
-        todo = [root]
+        todo = deque([root])
         while todo:
-            here = todo.pop(0)
+            here = todo.popleft()
             for joint in assembly.joints:
                 if here not in joint.members:
                     continue
                 other = joint.member_b if joint.member_a == here else joint.member_a
-                if other in visited or not assembly.has_member(other):
+                if other in visited or other not in member_ids:
                     continue
                 visited.add(other)
                 parent_edge[other] = (here, joint)
@@ -307,20 +312,20 @@ def posed(assembly: Assembly, preview: dict[str, float] | None = None) -> Assemb
     angles = {j.id: j.angle for j in assembly.joints} | (preview or {})
     moves: dict[str, np.ndarray] = {}
     joint_moves: dict[str, np.ndarray] = {}
-    roots = [GROUND, *(m.id for m in assembly.members)]
-    for root in roots:
+    member_ids = {m.id for m in assembly.members}
+    for root in (GROUND, *(m.id for m in assembly.members)):
         if root in moves:
             continue
         moves[root] = np.eye(4)
-        todo = [root]
+        todo = deque([root])
         while todo:
-            here = todo.pop(0)
+            here = todo.popleft()
             for joint in assembly.joints:
                 if here not in joint.members or joint.id in joint_moves:
                     continue
                 joint_moves[joint.id] = moves[here]
                 other = joint.member_b if joint.member_a == here else joint.member_a
-                if other in moves or not assembly.has_member(other):
+                if other in moves or other not in member_ids:
                     continue
                 turn = np.eye(4)
                 angle = angles.get(joint.id, 0.0)

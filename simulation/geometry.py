@@ -347,6 +347,9 @@ def describe_arm(arm: Arm) -> list[str]:
     return lines
 
 
+RAY_SLACK = 1e-9   # metres. A triangle this close to the ray's side still gets the full test
+
+
 def _ray_triangle_intersections(
     orig: np.ndarray, direction: np.ndarray, vertices: np.ndarray, faces: np.ndarray,
 ) -> np.ndarray:
@@ -354,7 +357,30 @@ def _ray_triangle_intersections(
 
     Returns an array of intersection distances along the ray for each face.
     Non-hits are returned as ``np.inf``.
+
+    Most triangles are nowhere near the ray, so they are ruled out first, cheaply: seen along the
+    ray, a triangle whose three corners are all on one side of it can't be crossed. Only the few
+    left get the full test.
     """
+    distances = np.full(len(faces), np.inf, dtype=float)
+    # Two directions across the ray. Seen along it, the ray is the point (0, 0).
+    across = np.cross(direction, np.eye(3)[np.argmin(np.abs(direction))])
+    across /= np.linalg.norm(across)
+    other = np.cross(direction, across)
+    other /= np.linalg.norm(other)
+    seen = (np.asarray(vertices) - orig) @ np.column_stack([across, other])
+    # One bit for each side a corner is on: right, left, above, below. A triangle with a bit
+    # set in all three corners is wholly on that side.
+    sides = ((seen[:, 0] > RAY_SLACK) | (seen[:, 0] < -RAY_SLACK) << 1
+             | (seen[:, 1] > RAY_SLACK) << 2 | (seen[:, 1] < -RAY_SLACK) << 3).astype(np.uint8)
+    near = np.flatnonzero((sides[faces[:, 0]] & sides[faces[:, 1]] & sides[faces[:, 2]]) == 0)
+    if near.size:
+        distances[near] = _moller_trumbore(orig, direction, vertices, faces[near])
+    return distances
+
+
+def _moller_trumbore(orig: np.ndarray, direction: np.ndarray, vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    """The full ray/triangle test, for each face: how far along the ray it is crossed, or inf."""
     v0 = vertices[faces[:, 0]]
     v1 = vertices[faces[:, 1]]
     v2 = vertices[faces[:, 2]]

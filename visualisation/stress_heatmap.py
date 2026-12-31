@@ -131,10 +131,39 @@ class StressHeatmap:
         self.arm = arm
         self.section = arm["section"]
         self.vertices = np.asarray(arm["vertices"], dtype=float)
-        self._y = self.vertices[:, 1]
         self._signed_stress: np.ndarray | None = None
         self._angle_deg: float | None = None
         self._inputs: Inputs | None = None
+        self._prepare()
+
+    def _prepare(self) -> None:
+        """Work out once what never changes between runs: where each vertex sits between two slices,
+        and how much stress one unit of Mx, Mz and pull gives there. Only the bending changes."""
+        places = self.section.places
+        y = np.clip(self.vertices[:, 1], places[0], places[-1])
+
+        # Find the slice interval each vertex falls in and interpolate.
+        if len(places) == 1:
+            prev = idx = np.zeros(len(y), dtype=int)
+            t = np.zeros(len(y))
+        else:
+            idx = np.searchsorted(places, y)
+            idx = np.clip(idx, 1, len(places) - 1)
+            prev = idx - 1
+            denom = places[idx] - places[prev]
+            denom = np.where(denom > 0, denom, 1.0)
+            t = np.clip((y - places[prev]) / denom, 0.0, 1.0)
+        self._prev, self._idx, self._t = prev.astype(np.int32), idx.astype(np.int32), t[:, None]
+
+        # Interpolate section properties linearly.
+        centroid = self._interp2d(self.section.centroids, prev, idx, t)
+        bend = self._interp3d(self.section.softness, prev, idx, t)
+        area = self._interp1d(self.section.areas, prev, idx, t)
+
+        # Offset from the structural centroid, not the STL geometric centre.
+        offset = self.vertices[:, [0, 2]] - centroid
+        # Stress per unit [Mx, Mz, pull]: offset @ bend for the bending, 1 / area for the pull.
+        self._per_unit = np.column_stack([np.einsum("ij,ijk->ik", offset, bend), 1.0 / area])
 
     # -------------------- Structural calculation --------------------
 
@@ -158,34 +187,10 @@ class StressHeatmap:
         mix = np.array([math.cos(angle), math.sin(angle)])
         bending = np.tensordot(mix, bending_pair, axes=1)  # (n_slices, 3)
 
-        places = self.section.places
-        y = np.clip(self._y, places[0], places[-1])
-
-        # Find the slice interval each vertex falls in and interpolate.
-        if len(places) == 1:
-            prev = idx = np.zeros(len(y), dtype=int)
-            t = np.zeros(len(y))
-        else:
-            idx = np.searchsorted(places, y)
-            idx = np.clip(idx, 1, len(places) - 1)
-            prev = idx - 1
-            denom = places[idx] - places[prev]
-            denom = np.where(denom > 0, denom, 1.0)
-            t = np.clip((y - places[prev]) / denom, 0.0, 1.0)
-
-        # Interpolate section properties and internal forces linearly.
-        centroid = self._interp2d(self.section.centroids, prev, idx, t)
-        bend = self._interp3d(self.section.softness, prev, idx, t)
-        area = self._interp1d(self.section.areas, prev, idx, t)
-        mx, mz, pull = (self._interp1d(bending[:, k], prev, idx, t) for k in range(3))
-
-        # Offset from the structural centroid, not the STL geometric centre.
-        offset = self.vertices[:, [0, 2]] - centroid
-
-        # Signed bending stress: offset @ bend @ [Mx, Mz].
-        coeff = np.einsum("ij,ijk->ik", offset, bend)  # (n_vertices, 2)
-        sigma_bending = coeff[:, 0] * mx + coeff[:, 1] * mz
-        return sigma_bending + pull / area
+        # Mx, Mz and pull at each vertex, interpolated between its two slices.
+        low = bending[self._prev]
+        at_vertex = low + self._t * (bending[self._idx] - low)   # (n_vertices, 3)
+        return np.einsum("ij,ij->i", self._per_unit, at_vertex)
 
     def member_values(self, bending_pair: np.ndarray | None, yield_stress: float, angle_deg: float,
                       mode: "HeatmapMode") -> np.ndarray:
@@ -197,23 +202,13 @@ class StressHeatmap:
         if bending_pair is None or np.shape(bending_pair) != expected or not np.isfinite(bending_pair).all():
             return np.full(len(self.vertices), np.nan)
         sigma = self.stress_from(bending_pair, angle_deg)
-        if mode in (HeatmapMode.NORMAL_STRESS, HeatmapMode.SIGNED_STRESS):
-            return sigma
-        with np.errstate(divide="ignore", invalid="ignore"):
-            return np.where(np.abs(sigma) > 0, yield_stress / np.abs(sigma), math.inf)
+        return sigma if mode in (HeatmapMode.NORMAL_STRESS, HeatmapMode.SIGNED_STRESS) else safety_from(sigma, yield_stress)
 
     def safety_factors(self) -> np.ndarray:
         """Return yield / |sigma| for the stress last computed by ``compute``."""
         if self._signed_stress is None or self._inputs is None:
             raise RuntimeError("compute() must be called before safety_factors()")
-        yield_stress = self._inputs.material["yield"]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            sf = np.where(
-                np.abs(self._signed_stress) > 0,
-                yield_stress / np.abs(self._signed_stress),
-                math.inf,
-            )
-        return sf
+        return safety_from(self._signed_stress, self._inputs.material["yield"])
 
     def peak(self) -> StressPeak:
         """Information about the vertex with the largest stress magnitude."""
@@ -327,21 +322,10 @@ class StressHeatmap:
     @staticmethod
     def remove_from_mesh(mesh: pv.PolyData, actor: pv.Actor, scalar_bar: Any | None) -> None:
         """Restore the mesh to its original single-colour appearance."""
-        mapper = actor.GetMapper()
-        mapper.SetScalarVisibility(False)
-        mapper.SetLookupTable(None)
-        mapper.SetScalarModeToDefault()
-        mapper.Update()
+        plain_colour(actor)
         if scalar_bar is not None:
             scalar_bar.SetVisibility(False)
-        for name in [*mesh.point_data.keys()]:
-            if name in (
-                HeatmapMode.NORMAL_STRESS.value,
-                HeatmapMode.SIGNED_STRESS.value,
-                HeatmapMode.SAFETY_FACTOR.value,
-            ) or name.startswith(MEMBER_ARRAY):
-                del mesh.point_data[name]
-        mesh.point_data.active_scalars_name = None
+        clear_heatmap_arrays(mesh)
 
     # -------------------- Helpers --------------------
 
@@ -359,6 +343,30 @@ class StressHeatmap:
 
 
 MEMBER_ARRAY = "member stress "   # the point array for each member is this plus its id
+
+
+def plain_colour(actor: pv.Actor) -> None:
+    """Draw an actor in its own single colour again, not from a heatmap array."""
+    mapper = actor.GetMapper()
+    mapper.SetScalarVisibility(False)
+    mapper.SetLookupTable(None)
+    mapper.SetScalarModeToDefault()
+    mapper.Update()
+
+
+def clear_heatmap_arrays(mesh: pv.PolyData) -> None:
+    """Drop every heatmap array from a mesh, so it holds only its shape and normals."""
+    modes = {mode.value for mode in HeatmapMode}
+    for name in [*mesh.point_data.keys()]:
+        if name in modes or name.startswith(MEMBER_ARRAY):
+            del mesh.point_data[name]
+    mesh.point_data.active_scalars_name = None
+
+
+def safety_from(sigma: np.ndarray, yield_stress: float) -> np.ndarray:
+    """yield / |sigma| at every point: infinite where there is no stress, and missing where it is missing."""
+    with np.errstate(divide="ignore"):
+        return yield_stress / np.abs(sigma)
 
 
 def lookup_table(mode: HeatmapMode, scalar_range: tuple[float, float]) -> pv.LookupTable:

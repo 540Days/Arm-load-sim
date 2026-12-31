@@ -35,7 +35,10 @@ from visualisation.stress_heatmap import (
     HeatmapMode,
     StressHeatmap,
     StressPeak,
+    clear_heatmap_arrays,
     lookup_table,
+    plain_colour,
+    safety_from,
     scalar_bar_for,
     shared_scale,
 )
@@ -416,19 +419,18 @@ class Viewport(QFrame):
         active_names = {MEMBER_ARRAY + m.id for m in members}
         member_arms = {m.id: result.assembly.geometry_of(m) for m in members}
         member_heatmaps = {m.id: self._heatmap_for(member_arms[m.id]) for m in members}
-        raw = {
+        # Each member's stress is worked out once, for the colours and for the peak.
+        stresses = {
             m.id: member_heatmaps[m.id].member_values(
-                getattr(result.members.get(m.id), "bending", None),
-                MATERIALS[m.material]["yield"],
-                angle_deg,
-                mode,
-            )
+                getattr(result.members.get(m.id), "bending", None), 0.0, angle_deg, HeatmapMode.SIGNED_STRESS)
             for m in members
         }
+        raw = stresses if mode != HeatmapMode.SAFETY_FACTOR else {
+            m.id: safety_from(stresses[m.id], MATERIALS[m.material]["yield"]) for m in members}
         shown, scalar_range, capped = shared_scale(raw, mode)
         lut = lookup_table(mode, scalar_range)
         actors = {FIRST_MEMBER: self.arm_actor, **self.member_actors}
-        touched_meshes = {id(self._mesh_for(arm)): self._mesh_for(arm) for arm in member_arms.values()}
+        touched_meshes = {id(arm): self._mesh_for(arm) for arm in member_arms.values()}
         for geom_mesh in touched_meshes.values():
             for name in [*geom_mesh.point_data.keys()]:
                 if name.startswith(MEMBER_ARRAY) and name not in active_names:
@@ -449,7 +451,7 @@ class Viewport(QFrame):
             mapper.Update()
         missing = any(np.isnan(values).any() for values in shown.values())
         self._heatmap_scalar_bar = scalar_bar_for(self.plotter, lut, mode, scalar_range, missing)
-        self._heatmap_peak = _assembly_peak(result, member_heatmaps, angle_deg)
+        self._heatmap_peak = _assembly_peak(result, member_heatmaps, stresses)
         self._heatmap_cap = scalar_range[1] if capped else None
         self._update_peak_marker()
         self._update_heatmap_info()
@@ -466,22 +468,10 @@ class Viewport(QFrame):
         if self.arm is None or self._heatmap is None or self.mesh is None or self.arm_actor is None:
             return
         for actor in self.member_actors.values():
-            mapper = actor.GetMapper()
-            mapper.SetScalarVisibility(False)
-            mapper.SetLookupTable(None)
-            mapper.SetScalarModeToDefault()
-            mapper.Update()
+            plain_colour(actor)
         for geom_mesh in self._geometry_meshes.values():
-            if geom_mesh is self.mesh:
-                continue
-            for name in [*geom_mesh.point_data.keys()]:
-                if name in (
-                    HeatmapMode.NORMAL_STRESS.value,
-                    HeatmapMode.SIGNED_STRESS.value,
-                    HeatmapMode.SAFETY_FACTOR.value,
-                ) or name.startswith(MEMBER_ARRAY):
-                    del geom_mesh.point_data[name]
-            geom_mesh.point_data.active_scalars_name = None
+            if geom_mesh is not self.mesh:
+                clear_heatmap_arrays(geom_mesh)
         StressHeatmap.remove_from_mesh(self.mesh, self.arm_actor, self._heatmap_scalar_bar)
         if self._heatmap_scalar_bar is not None:
             self.plotter.remove_scalar_bar(render=False)
@@ -1230,14 +1220,12 @@ def _polydata_for(arm: Arm) -> pv.PolyData:
 
 
 def _assembly_peak(
-    result: Any, heatmaps: StressHeatmap | dict[str, StressHeatmap], angle_deg: float,
+    result: Any, heatmaps: dict[str, StressHeatmap], stresses: dict[str, np.ndarray],
 ) -> StressPeak | None:
-    """The vertex with the largest stress in any member, from that member's own result, in assembly axes."""
+    """The vertex with the largest stress in any member, from each member's stress (Pa, signed), in assembly axes."""
     best = None
     for member in result.assembly.members:
-        heatmap = heatmaps[member.id] if isinstance(heatmaps, dict) else heatmaps
-        sigma = heatmap.member_values(getattr(result.members.get(member.id), "bending", None), 0.0, angle_deg,
-                                      HeatmapMode.NORMAL_STRESS)
+        heatmap, sigma = heatmaps[member.id], stresses[member.id]
         if not np.isfinite(sigma).any():
             continue
         index = int(np.nanargmax(np.abs(sigma)))
