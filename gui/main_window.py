@@ -75,6 +75,8 @@ from simulation.assembly import (
     REVOLUTE,
     SHOULDER,
     describe_axis,
+    downstream_of,
+    joint_in_loop,
     posed,
     shoulder_axis,
     single_member,
@@ -323,8 +325,11 @@ class MainWindow(QMainWindow):
         self.heatmap_mode.setItemData(0, "Size of the normal stress, |σ|: tension and compression show the same.",
                                       Qt.ItemDataRole.ToolTipRole)
         self.heatmap_mode.addItem("Safety factor", HeatmapMode.SAFETY_FACTOR)
+        self.heatmap_mode.addItem("Normal stress (σ)", HeatmapMode.SIGNED_STRESS)
+        self.heatmap_mode.setItemData(2, "Signed normal stress, σ: red is tension (+), blue is compression (−).",
+                                      Qt.ItemDataRole.ToolTipRole)
         self.heatmap_mode.setEnabled(False)
-        self.heatmap_mode.setFixedWidth(130)
+        self.heatmap_mode.setFixedWidth(145)
         self.heatmap_mode.currentIndexChanged.connect(self.on_heatmap_mode_changed)
 
         bar.add_group("File", [self.browse_button, self.report_button])
@@ -901,12 +906,12 @@ class MainWindow(QMainWindow):
         return self.assembly is not None and len(self.assembly.members) > 1
 
     def issues(self) -> list:
-        """The checks before a run, done again only when the assembly changes."""
+        """The checks before a run, on the posed assembly, done again only when the assembly changes."""
         if self.assembly is None:
             return []
         signature = self.assembly.signature()
         if self._checked[0] != signature:
-            self._checked = (signature, validate(self.assembly))
+            self._checked = (signature, validate(posed(self.assembly)))
         return self._checked[1]
 
     # -------------------- Where things stand --------------------
@@ -1142,7 +1147,15 @@ class MainWindow(QMainWindow):
             for label in (self.pivot_contact, self.payload_contact):
                 label.setText(_note("no arm imported"))
             return
-        self._gaps = tuple(distance_to_arm(self.arm, p) for p in (inputs.pivot_position, inputs.payload_on(self.arm)))
+        carrier_arm = self.arm
+        if self.assembly is not None and any(load.id == PAYLOAD for load in self.assembly.loads):
+            carrier = self.assembly.load(PAYLOAD).member
+            if self.assembly.has_member(carrier):
+                carrier_arm = self.assembly.geometry_of(self.assembly.member(carrier))
+        self._gaps = (
+            distance_to_arm(self.arm, inputs.pivot_position),
+            distance_to_arm(carrier_arm, inputs.payload_on(carrier_arm)),
+        )
         for label, gap in zip((self.pivot_contact, self.payload_contact), self._gaps):
             if gap <= CONTACT_TOLERANCE:
                 label.setText(f"<span style='color:{STATUS['Pass'][2]}'>On the arm</span>")
@@ -1153,10 +1166,13 @@ class MainWindow(QMainWindow):
         """Colour the members by the last run's stress when it is ticked and the run matches the settings.
 
         One member: the arm's heatmap, as always. Several: every member from the assembly run, on
-        one scale. Anything else shows plain metal. Returns whether the heatmap is showing.
+        one scale. Hidden while previewing a joint angle so stale stress never rides on moved parts.
+        Anything else shows plain metal. Returns whether the heatmap is showing.
         """
         checked, mode = self.heatmap_checkbox.isChecked(), self.heatmap_mode.currentData()
-        if self.has_assembly():
+        if self._editing:
+            showing = False
+        elif self.has_assembly():
             showing = checked and self.assembly_results_are_current()
             if showing:
                 self.viewport.show_assembly_heatmap(self.assembly_run.result, self.angle, mode)
@@ -1172,7 +1188,10 @@ class MainWindow(QMainWindow):
     def on_heatmap_toggled(self, checked: bool) -> None:
         """Show or hide the structural stress heatmap on the 3D view."""
         if not self._refresh_heatmap() and checked:
-            self.say("The heatmap shows once there are up-to-date results. Press Run.")
+            if self._editing:
+                self.say("Finish or cancel adjusting the joint angle to view the heatmap.")
+            else:
+                self.say("The heatmap shows once there are up-to-date results. Press Run.")
 
     def on_heatmap_mode_changed(self) -> None:
         """Switch between stress and safety-factor colouring."""
@@ -1390,10 +1409,12 @@ class MainWindow(QMainWindow):
     def carry_payload_on(self, member_id: str) -> None:
         """A new carrier takes the payload to the metal at its far end. Its place is in the carrier's axes."""
         self.assembly.update(self.assembly.load(PAYLOAD), member=member_id)
-        self._set_payload(closest_on_arm(self.arm, [0, self.arm["arm_length"], 0]))
+        arm = self.assembly.geometry_of(self.assembly.member(member_id))
+        self._set_payload(closest_on_arm(arm, [0, arm["arm_length"], 0]))
 
     def _show_member(self, member_id: str) -> None:
-        member, arm = self.assembly.member(member_id), self.arm
+        member = self.assembly.member(member_id)
+        arm = self.assembly.geometry_of(member)
         controls = (self.member_name, self.member_material, *self.member_position, *self.member_rotation)
         blockers = [QSignalBlocker(control) for control in controls]
         self.member_values["ID"].setText(member.id)
@@ -1442,9 +1463,13 @@ class MainWindow(QMainWindow):
         self.joint_motor.setCurrentIndex(max(self.joint_motor.findData(joint.motor), 0))
         self.joint_motor.setEnabled(held)
         self.joint_values["Saved angle"].setText(
-            f"{joint.angle:g}° {_note('from where it was built')}" if held
-            else _note("only a held revolute joint has an angle to set"))
-        self.angle_button.setEnabled(held and not self._editing)
+            f"{joint.angle:g}° {_note('from where it was built')}" if revolute
+            else _note("only a revolute joint can turn"))
+        self.joint_values["During a run"].setText(
+            "Locked at the saved angle. Loads can't turn it; the results give the torque that holds it." if held
+            else "Starts at the saved angle and turns freely about its axis (carries no torque about it)." if revolute
+            else "Fixed: no relative movement or turning.")
+        self.angle_button.setEnabled(revolute and not self._editing)
         for box, value in zip(self.joint_position, joint.position):
             box.setValue(value * 1000)
         for box, value in zip(self.joint_axis, joint.axis):
@@ -1461,26 +1486,50 @@ class MainWindow(QMainWindow):
 
     def on_joint_edited(self) -> None:
         joint = self.assembly.joint(self.selected.partition(":")[2])
-        self.assembly.update(
-            joint, name=self.joint_name.text().strip(), kind=self.joint_kind.currentData(),
-            member_a=self.joint_sides[0].currentText(), member_b=self.joint_sides[1].currentText(),
-            held=self.joint_held.isChecked(), motor=self.joint_motor.currentData() or "",
-            position=[box.value() / 1000 for box in self.joint_position],
-            axis=[box.value() for box in self.joint_axis])
+        kind = self.joint_kind.currentData()
+        changes = {
+            "name": self.joint_name.text().strip(),
+            "kind": kind,
+            "member_a": self.joint_sides[0].currentText(),
+            "member_b": self.joint_sides[1].currentText(),
+            "held": self.joint_held.isChecked(),
+            "motor": self.joint_motor.currentData() or "",
+            "position": [box.value() / 1000 for box in self.joint_position],
+            "axis": [box.value() for box in self.joint_axis],
+        }
+        if kind != REVOLUTE and joint.angle:
+            changes["angle"] = 0.0
+        self.assembly.update(joint, **changes)
         self.on_assembly_changed()
 
-    # Adjusting a held joint's angle: a preview until saved, and never a freedom in the solver.
+    # Adjusting a revolute joint's angle: a preview until saved. Held joints stay locked in the solver;
+    # free revolute joints start at their saved angle and remain free to turn during a run.
 
     def on_angle_edit(self) -> None:
         joint = self.assembly.joint(self.selected.partition(":")[2])
+        if joint.kind != REVOLUTE:
+            return
         self._editing, self._preview_angle = joint.id, joint.angle
         for control in (self.angle_slider, self.angle_number):
             with QSignalBlocker(control):
                 control.setValue(round(joint.angle) if control is self.angle_slider else joint.angle)
-        self.angle_note.setText(f"Preview. The members beyond {joint.id} follow; results and the saved "
-                                f"angle ({joint.angle:g}°) don't change until you save.")
+        moving = downstream_of(self.assembly, joint.id)
+        if moving:
+            moved_text = ", ".join(sorted(moving))
+            note = (f"Preview only: {moved_text} turn about {joint.id} while the rest stays put. "
+                    f"Saved angle ({joint.angle:g}°) and results don't change until you save.")
+        else:
+            note = f"No members lie downstream of {joint.id} to turn."
+        if not joint.held:
+            note += " Saving sets its starting position; the joint stays free to turn during a run."
+        if joint_in_loop(self.assembly, joint.id):
+            note += " Note: this joint is part of a closed loop; loop-closing joints are not re-solved automatically."
+        self.angle_note.setText(note)
         self.angle_editor.show()
         self.angle_button.setEnabled(False)
+        self.viewport.set_joint_edit(joint.id, moving, draw=False)
+        self._refresh_heatmap()
+        self._draw_assembly()
         self.say(f"Adjusting {joint.id}. Save to keep the new angle.")
 
     def on_angle_preview(self, value: float) -> None:
@@ -1495,10 +1544,13 @@ class MainWindow(QMainWindow):
 
     def on_angle_save(self) -> None:
         joint_id, angle = self._editing, self._preview_angle
-        self._end_angle_edit(f"Saved: {joint_id} at {angle:g}°.")
+        self._editing = None
+        self.angle_editor.hide()
+        self.viewport.set_joint_edit(None, draw=False)
         self.assembly.update(self.assembly.joint(joint_id), angle=angle)
         self.log(f"Set {joint_id} to {angle:g}°.")
         self.on_assembly_changed()
+        self.say(f"Saved: {joint_id} at {angle:g}°.")
 
     def on_angle_cancel(self) -> None:
         self._end_angle_edit("Angle not saved.")
@@ -1506,8 +1558,15 @@ class MainWindow(QMainWindow):
     def _end_angle_edit(self, message: str) -> None:
         self._editing = None
         self.angle_editor.hide()
-        self.angle_button.setEnabled(True)
+        self.viewport.set_joint_edit(None, draw=False)
+        page, _, part = self.selected.partition(":")
+        can_edit = (
+            page == "joint" and self.assembly is not None
+            and any(j.id == part and j.kind == REVOLUTE for j in self.assembly.joints)
+        )
+        self.angle_button.setEnabled(can_edit)
         self._draw_assembly()
+        self._refresh_heatmap()
         self.say(message)
 
     def _draw_assembly(self) -> None:
@@ -1516,7 +1575,7 @@ class MainWindow(QMainWindow):
             return
         preview = {self._editing: self._preview_angle} if self._editing else None
         if self.arm is not None:
-            self.viewport.show_assembly(posed(self.assembly, preview))
+            self.viewport.show_assembly(posed(self.assembly, preview), draw=False)
             self.viewport.show_setup(self.read_inputs(), self.angle)
 
     def _connections(self, member_id: str) -> tuple[str, str]:
@@ -1525,7 +1584,8 @@ class MainWindow(QMainWindow):
         for joint in self.assembly.joints_on(member_id):
             other = joint.member_b if joint.member_a == member_id else joint.member_a
             joints.append(f"{joint.id} ({_joint_kind(joint).lower()}) to {'the ground' if other == GROUND else other}")
-        own = self.arm["volume"] * MATERIALS[self.assembly.member(member_id).material]["density"]
+        member = self.assembly.member(member_id)
+        own = self.assembly.geometry_of(member)["volume"] * MATERIALS[member.material]["density"]
         loads = [f"{load.id} {load.name}: {grams(load.mass)}" for load in self.assembly.loads_on(member_id)]
         loads.append(f"Own weight: {grams(own)}, {newtons(own * GRAVITY)}")
         return ", ".join(joints) or "None", "<br>".join(loads)

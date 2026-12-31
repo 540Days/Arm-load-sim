@@ -9,14 +9,16 @@ of the member that carries it, so it moves with that member. For the first membe
 same axes the Pivot and Payload X / Y / Z have always been typed in. The whole assembly swings
 about the shoulder pivot, so the arm-angle slider turns all of it together.
 
-A held revolute joint has a configured angle. posed() turns everything beyond it to that angle
-before it is drawn or solved. That is configuration only: the solver still holds the joint still.
+A revolute joint has a configured angle. posed() turns everything beyond it to that angle before
+it is drawn or solved. That is configuration only: held joints stay locked during a run and free
+revolute joints stay free to turn about their axis.
 
 Members are instances of a geometry. Many members can share one STL: it is read and measured
 once, and each member only adds where it sits and what it is made of.
 """
 
 import math
+import warnings
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -90,7 +92,7 @@ class Joint:
     axis: Vector = (0.0, 0.0, 1.0)
     held: bool = False
     name: str = ""
-    angle: float = 0.0     # degrees side B is turned about the axis from where it was built. Held joints only
+    angle: float = 0.0     # degrees side B is turned about the axis from where it was built (revolute joints)
     motor: str = ""        # label of the motor that holds it (motor_specs), or "" for no rating
 
     @property
@@ -220,30 +222,112 @@ def _turn_about(place: ArrayLike, axis: np.ndarray, degrees: float) -> np.ndarra
     return turn
 
 
-def posed(assembly: Assembly, preview: dict[str, float] | None = None) -> Assembly:
-    """A copy with every held revolute joint turned to its angle, carrying what lies beyond it.
+def _euler_xyz(matrix: np.ndarray) -> Vector:
+    """Extrinsic XYZ Euler angles (degrees) matching Member.turn, without gimbal-lock warnings."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="Gimbal lock detected", category=UserWarning)
+        return _vector(Rotation.from_matrix(matrix).as_euler("xyz", degrees=True))
 
-    preview gives angles to use instead of the saved ones, for drawing a joint while it is edited.
-    "Beyond" is the side away from the ground. A closed loop is posed along the first path found
-    to each member, and the joint that closes it is not checked for fit.
+
+def _kinematic_tree(assembly: Assembly) -> tuple[dict[str, tuple[str, Joint]], dict[str, list[str]]]:
+    """Build the traversal order used by posed() from GROUND first, then any disconnected components.
+
+    Returns:
+        parent_edge: member_id -> (parent_id, joint) for each tree edge that places a member.
+        children: node_id -> list of child member_ids directly below it in the tree.
+    """
+    visited: set[str] = set()
+    parent_edge: dict[str, tuple[str, Joint]] = {}
+    children: dict[str, list[str]] = {}
+    roots = [GROUND, *(m.id for m in assembly.members)]
+    for root in roots:
+        if root in visited:
+            continue
+        visited.add(root)
+        todo = [root]
+        while todo:
+            here = todo.pop(0)
+            for joint in assembly.joints:
+                if here not in joint.members:
+                    continue
+                other = joint.member_b if joint.member_a == here else joint.member_a
+                if other in visited or not assembly.has_member(other):
+                    continue
+                visited.add(other)
+                parent_edge[other] = (here, joint)
+                children.setdefault(here, []).append(other)
+                todo.append(other)
+    return parent_edge, children
+
+
+def joint_in_loop(assembly: Assembly, joint_id: str) -> bool:
+    """True if removing this joint still leaves another path of joints between its two sides."""
+    joint = assembly.joint(joint_id)
+    others = [j for j in assembly.joints if j.id != joint_id]
+    reached, todo = {joint.member_a}, [joint.member_a]
+    while todo:
+        here = todo.pop()
+        for link in others:
+            if here in link.members:
+                other = link.member_b if link.member_a == here else link.member_a
+                if other == joint.member_b:
+                    return True
+                if other not in reached:
+                    reached.add(other)
+                    todo.append(other)
+    return False
+
+
+def downstream_of(assembly: Assembly, joint_id: str) -> set[str]:
+    """The members that turn when this non-grounded revolute joint is adjusted."""
+    joint = assembly.joint(joint_id)
+    if joint.kind != REVOLUTE or joint.grounded:
+        return set()
+    parent_edge, children = _kinematic_tree(assembly)
+    start = next((member_id for member_id, (_, edge) in parent_edge.items() if edge.id == joint_id), None)
+    if start is None:
+        return set()
+    moving: set[str] = set()
+    todo = [start]
+    while todo:
+        here = todo.pop()
+        moving.add(here)
+        todo.extend(children.get(here, ()))
+    return moving
+
+
+def posed(assembly: Assembly, preview: dict[str, float] | None = None) -> Assembly:
+    """A new copy with every non-grounded revolute joint turned to its angle, carrying what lies beyond it.
+
+    Never mutates the input assembly. preview gives temporary angles to use instead of saved ones,
+    for drawing a joint while it is edited. "Beyond" is the side away from the ground (or member B
+    for a disconnected subassembly). A closed loop is posed along the first path found to each
+    member, and the joint that closes it is not re-solved for fit.
     """
     angles = {j.id: j.angle for j in assembly.joints} | (preview or {})
-    moves, joint_moves, todo = {GROUND: np.eye(4)}, {}, [GROUND]
-    while todo:
-        here = todo.pop(0)
-        for joint in assembly.joints:
-            if here not in joint.members or joint.id in joint_moves:
-                continue
-            joint_moves[joint.id] = moves[here]
-            other = joint.member_b if joint.member_a == here else joint.member_a
-            if other in moves or not assembly.has_member(other):
-                continue
-            turn = np.eye(4)
-            angle = angles.get(joint.id, 0.0)
-            if joint.kind == REVOLUTE and joint.held and not joint.grounded and angle and np.linalg.norm(joint.axis):
-                turn = _turn_about(joint.position, joint.unit_axis(), angle if joint.member_a == here else -angle)
-            moves[other] = moves[here] @ turn
-            todo.append(other)
+    moves: dict[str, np.ndarray] = {}
+    joint_moves: dict[str, np.ndarray] = {}
+    roots = [GROUND, *(m.id for m in assembly.members)]
+    for root in roots:
+        if root in moves:
+            continue
+        moves[root] = np.eye(4)
+        todo = [root]
+        while todo:
+            here = todo.pop(0)
+            for joint in assembly.joints:
+                if here not in joint.members or joint.id in joint_moves:
+                    continue
+                joint_moves[joint.id] = moves[here]
+                other = joint.member_b if joint.member_a == here else joint.member_a
+                if other in moves or not assembly.has_member(other):
+                    continue
+                turn = np.eye(4)
+                angle = angles.get(joint.id, 0.0)
+                if joint.kind == REVOLUTE and not joint.grounded and angle and np.linalg.norm(joint.axis):
+                    turn = _turn_about(joint.position, joint.unit_axis(), angle if joint.member_a == here else -angle)
+                moves[other] = moves[here] @ turn
+                todo.append(other)
 
     copy = Assembly(dict(assembly.geometries), list(assembly.members), list(assembly.joints), list(assembly.loads),
                     assembly.swing_plane)
@@ -251,8 +335,7 @@ def posed(assembly: Assembly, preview: dict[str, float] | None = None) -> Assemb
         move = moves.get(member.id, np.eye(4))
         if not np.allclose(move, np.eye(4)):
             matrix = move @ member.matrix()
-            copy.members[i] = replace(member, position=_vector(matrix[:3, 3]), rotation=_vector(
-                Rotation.from_matrix(matrix[:3, :3]).as_euler("xyz", degrees=True)))
+            copy.members[i] = replace(member, position=_vector(matrix[:3, 3]), rotation=_euler_xyz(matrix[:3, :3]))
     for i, joint in enumerate(copy.joints):
         move = joint_moves.get(joint.id, np.eye(4))
         if not np.allclose(move, np.eye(4)):

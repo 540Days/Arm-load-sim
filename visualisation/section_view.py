@@ -26,7 +26,15 @@ from simulation.engine import Beam, Inputs
 from simulation.geometry import Arm
 from visualisation.units import mpa
 from visualisation.stress_heatmap import (
-    SAFETY_CMAP, SAFETY_TITLE, STRESS_CMAP, STRESS_TITLE, HeatmapMode, StressHeatmap, display_values,
+    SAFETY_CMAP,
+    SAFETY_TITLE,
+    SIGNED_CMAP,
+    SIGNED_TITLE,
+    STRESS_CMAP,
+    STRESS_TITLE,
+    HeatmapMode,
+    StressHeatmap,
+    display_values,
 )
 
 BACKGROUND, TEXT, QUIET, LINE = "#20232A", "#E6E9EF", "#A0A7B4", "#383D48"   # the window's dark theme
@@ -272,6 +280,8 @@ class SectionView(QWidget):
 
         if self._mode == HeatmapMode.NORMAL_STRESS:
             values, cmap, cbar_label = snap.stress, STRESS_CMAP, STRESS_TITLE
+        elif self._mode == HeatmapMode.SIGNED_STRESS:
+            values, cmap, cbar_label = snap.stress, SIGNED_CMAP, SIGNED_TITLE
         else:
             with np.errstate(divide="ignore", invalid="ignore"):
                 values = np.where(
@@ -310,6 +320,7 @@ class SectionView(QWidget):
             f"Compression peak {mpa(snap.min_stress)} at X {min_mm[0]:.1f}, Z {min_mm[1]:.1f} mm · "
             f"Centroid X {snap.centroid[0] * 1000:.1f}, Z {snap.centroid[1] * 1000:.1f} mm · "
             + ("Blue is low stress, not missing data." if self._mode == HeatmapMode.NORMAL_STRESS
+               else "Red is tension (+), blue is compression (−)." if self._mode == HeatmapMode.SIGNED_STRESS
                else "Red is a low safety factor, blue a high one.")
         )
 

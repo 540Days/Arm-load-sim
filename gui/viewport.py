@@ -51,6 +51,8 @@ JOINT_COLOUR = "#C084FC"
 # A part under the pointer, and the selected part. The arm keeps its heatmap colours either way.
 HOVER = {"arm": "#D6DEEA", "pivot": "#9CC6FF", "payload": "#FFB070", "member": "#C8D2DE", "joint": "#DDB8FF"}
 SELECTED = {"arm": "#8DB4EE", "pivot": ACCENT, "payload": ACCENT, "member": "#8DB4EE", "joint": ACCENT}
+EDIT_JOINT_COLOUR = "#F59E0B"    # active joint and its axis line while adjusting its angle
+EDIT_MOVING_COLOUR = "#9BC4F8"   # downstream members rotating during joint-angle preview
 CLICK_SLOP = 4   # pixels the pointer may move between press and release and still count as a click
 
 VIEWS = {name.title(): direction for name, direction in FACE_DIRECTIONS.items()}
@@ -201,11 +203,16 @@ class Viewport(QFrame):
         self._heatmap_visible = False
         self._hover = None
         self._selected = None
+        self._edit_joint = None       # joint id currently in angle-preview mode, if any
+        self._edit_moving = set()     # member ids rotating downstream of _edit_joint
         self._guides = True      # the floor grid and the axis arrows
         self._grid_key = None
         self.assembly = None
         self.member_actors = {}   # member id -> actor, for every member but the first
         self.joint_actors = {}    # joint id -> (dot, axis line), for every joint but the shoulder
+        self._geometry_meshes = {}    # id(arm) -> pv.PolyData with smooth normals
+        self._geometry_heatmaps = {}  # id(arm) -> StressHeatmap
+        self._member_geometry = {}    # member id -> id(arm) currently bound to its actor
 
         self.plotter = QtInteractor(self)
         self.plotter.set_background(BACKGROUND)
@@ -294,7 +301,7 @@ class Viewport(QFrame):
 
     def show_arm(self, arm: Arm) -> None:
         """Draw a new model: the same triangles and size as the STL file."""
-        mesh = pv.PolyData.from_regular_faces(arm["vertices"], arm["faces"])
+        mesh = _polydata_for(arm)
         if self.arm_actor is not None:
             self.plotter.remove_actor(self.arm_actor, reset_camera=False, render=False)
         if self._heatmap_scalar_bar is not None:
@@ -308,6 +315,8 @@ class Viewport(QFrame):
         self.arm, self.mesh = arm, mesh
         self._clear_parts()
         self._heatmap = StressHeatmap(arm)
+        self._geometry_meshes = {id(arm): mesh}
+        self._geometry_heatmaps = {id(arm): self._heatmap}
         self._heatmap_visible = False
         for marker in self._markers:
             marker.SetVisibility(True)
@@ -316,6 +325,18 @@ class Viewport(QFrame):
         self._grid_key = None
         self._paint_parts()
 
+    def _mesh_for(self, arm: Arm) -> pv.PolyData:
+        key = id(arm)
+        if key not in self._geometry_meshes:
+            self._geometry_meshes[key] = _polydata_for(arm)
+        return self._geometry_meshes[key]
+
+    def _heatmap_for(self, arm: Arm) -> StressHeatmap:
+        key = id(arm)
+        if key not in self._geometry_heatmaps:
+            self._geometry_heatmaps[key] = StressHeatmap(arm)
+        return self._geometry_heatmaps[key]
+
     def show_setup(self, inputs: Inputs, angle: float) -> None:
         """Place the arm and every marker for these inputs and this arm angle."""
         if self.arm is None:
@@ -323,7 +344,7 @@ class Viewport(QFrame):
         self._inputs = inputs
         length = self.arm["arm_length"]
         self.pose = arm_pose(inputs.swing_plane, angle, inputs.pivot_position)
-        self.arm_actor.user_matrix = self.pose
+        self.arm_actor.user_matrix = self.pose @ self._member_matrix(FIRST_MEMBER)
         turn = self.pose[:3, :3]
 
         # The force is the one the sums use, turned with the arm.
@@ -381,8 +402,9 @@ class Viewport(QFrame):
     def show_assembly_heatmap(self, result: Any, angle_deg: float, mode: HeatmapMode) -> None:
         """Colour every member by its own stress from an assembly run, on one scale with one legend.
 
-        Each member's values come from its own beam result and material, on the shared mesh's
-        vertices in that member's own axes, so they move with the member's matrix and can't slide off it.
+        Each member's values come from its own geometry, beam result and material in that member's
+        own axes, so they move with the member's matrix and stay independent even when members share
+        one STL mesh.
         """
         if self.arm is None or self._heatmap is None or self.mesh is None:
             return
@@ -391,15 +413,30 @@ class Viewport(QFrame):
             self.plotter.remove_scalar_bar(render=False)
             self._heatmap_scalar_bar = None
         members = result.assembly.members
-        raw = {m.id: self._heatmap.member_values(
-            getattr(result.members.get(m.id), "bending", None), MATERIALS[m.material]["yield"], angle_deg, mode)
-            for m in members}
+        active_names = {MEMBER_ARRAY + m.id for m in members}
+        member_arms = {m.id: result.assembly.geometry_of(m) for m in members}
+        member_heatmaps = {m.id: self._heatmap_for(member_arms[m.id]) for m in members}
+        raw = {
+            m.id: member_heatmaps[m.id].member_values(
+                getattr(result.members.get(m.id), "bending", None),
+                MATERIALS[m.material]["yield"],
+                angle_deg,
+                mode,
+            )
+            for m in members
+        }
         shown, scalar_range, capped = shared_scale(raw, mode)
         lut = lookup_table(mode, scalar_range)
         actors = {FIRST_MEMBER: self.arm_actor, **self.member_actors}
+        touched_meshes = {id(self._mesh_for(arm)): self._mesh_for(arm) for arm in member_arms.values()}
+        for geom_mesh in touched_meshes.values():
+            for name in [*geom_mesh.point_data.keys()]:
+                if name.startswith(MEMBER_ARRAY) and name not in active_names:
+                    del geom_mesh.point_data[name]
         for member_id, values in shown.items():
             name = MEMBER_ARRAY + member_id
-            self.mesh.point_data[name] = values
+            geom_mesh = self._mesh_for(member_arms[member_id])
+            geom_mesh.point_data[name] = values
             if member_id not in actors:
                 continue
             mapper = actors[member_id].GetMapper()
@@ -412,7 +449,7 @@ class Viewport(QFrame):
             mapper.Update()
         missing = any(np.isnan(values).any() for values in shown.values())
         self._heatmap_scalar_bar = scalar_bar_for(self.plotter, lut, mode, scalar_range, missing)
-        self._heatmap_peak = _assembly_peak(result, self._heatmap, angle_deg)
+        self._heatmap_peak = _assembly_peak(result, member_heatmaps, angle_deg)
         self._heatmap_cap = scalar_range[1] if capped else None
         self._update_peak_marker()
         self._update_heatmap_info()
@@ -431,7 +468,20 @@ class Viewport(QFrame):
         for actor in self.member_actors.values():
             mapper = actor.GetMapper()
             mapper.SetScalarVisibility(False)
+            mapper.SetLookupTable(None)
             mapper.SetScalarModeToDefault()
+            mapper.Update()
+        for geom_mesh in self._geometry_meshes.values():
+            if geom_mesh is self.mesh:
+                continue
+            for name in [*geom_mesh.point_data.keys()]:
+                if name in (
+                    HeatmapMode.NORMAL_STRESS.value,
+                    HeatmapMode.SIGNED_STRESS.value,
+                    HeatmapMode.SAFETY_FACTOR.value,
+                ) or name.startswith(MEMBER_ARRAY):
+                    del geom_mesh.point_data[name]
+            geom_mesh.point_data.active_scalars_name = None
         StressHeatmap.remove_from_mesh(self.mesh, self.arm_actor, self._heatmap_scalar_bar)
         if self._heatmap_scalar_bar is not None:
             self.plotter.remove_scalar_bar(render=False)
@@ -446,7 +496,7 @@ class Viewport(QFrame):
 
     # -------------------- Other members and joints --------------------
 
-    def show_assembly(self, assembly: Assembly) -> None:
+    def show_assembly(self, assembly: Assembly, draw: bool = True) -> None:
         """Draw every member after the first, and every joint after the shoulder, as the assembly says."""
         self.assembly = assembly
         if self.arm is None:
@@ -455,13 +505,18 @@ class Viewport(QFrame):
         joints = {j.id: j for j in assembly.joints if j.id != SHOULDER}
         for member_id in set(self.member_actors) - set(members):
             self.plotter.remove_actor(self.member_actors.pop(member_id), reset_camera=False, render=False)
+            self._member_geometry.pop(member_id, None)
         for joint_id in set(self.joint_actors) - set(joints):
             for actor in self.joint_actors.pop(joint_id):
                 self.plotter.remove_actor(actor, reset_camera=False, render=False)
-        for member_id in members:
+        for member_id, member in members.items():
+            member_arm = assembly.geometry_of(member)
+            geom_id = id(member_arm)
+            if member_id in self.member_actors and self._member_geometry.get(member_id) != geom_id:
+                self.plotter.remove_actor(self.member_actors.pop(member_id), reset_camera=False, render=False)
             if member_id not in self.member_actors:
-                # The same triangles as the first member, with a mapper of its own that never shows the heatmap.
-                mapper = pv.DataSetMapper(self.mesh)
+                # Members sharing one STL share its PolyData mesh; each keeps its own mapper and scalar array.
+                mapper = pv.DataSetMapper(self._mesh_for(member_arm))
                 mapper.scalar_visibility = False
                 actor = pv.Actor(mapper=mapper)
                 actor.prop.color = MEMBER_COLOUR
@@ -471,6 +526,7 @@ class Viewport(QFrame):
                 actor.SetPickable(False)
                 self.plotter.add_actor(actor, reset_camera=False, render=False, pickable=False)
                 self.member_actors[member_id] = actor
+                self._member_geometry[member_id] = geom_id
         options = {"pickable": False, "reset_camera": False, "render": False}
         for joint_id in joints:
             if joint_id not in self.joint_actors:
@@ -484,12 +540,18 @@ class Viewport(QFrame):
         self.arm_actor.SetVisibility(assembly.member(FIRST_MEMBER).visible if assembly.has_member(FIRST_MEMBER) else True)
         self._place_parts()
         self._paint_parts()
-        self.draw()
+        if self._heatmap_visible:
+            self._update_peak_marker()
+            self._update_heatmap_info()
+        if draw:
+            self.draw()
 
     def _clear_parts(self) -> None:
         for actor in [*self.member_actors.values(), *(a for pair in self.joint_actors.values() for a in pair)]:
             self.plotter.remove_actor(actor, reset_camera=False, render=False)
         self.member_actors, self.joint_actors = {}, {}
+        self._member_geometry = {}
+        self._edit_joint, self._edit_moving = None, set()
 
     def _place_parts(self) -> None:
         """Put the other members and the joint markers where the assembly says, swung with the arm."""
@@ -507,7 +569,13 @@ class Viewport(QFrame):
             line.SetVisibility(joint.kind == REVOLUTE)
             if joint.kind == REVOLUTE and np.linalg.norm(joint.axis) > 0:
                 axis = self.pose[:3, :3] @ joint.unit_axis()
-                line.user_matrix = placed(aim(axis)[:, [1, 2, 0]] * 0.06 * self.arm["arm_length"], place)
+                half = (0.11 if joint_id == self._edit_joint else 0.06) * self.arm["arm_length"]
+                line.user_matrix = placed(aim(axis)[:, [1, 2, 0]] * half, place)
+
+    def _member_matrix(self, member_id: str) -> np.ndarray:
+        if self.assembly is None or not self.assembly.has_member(member_id):
+            return np.eye(4)
+        return self.assembly.member(member_id).matrix()
 
     def _carrier_id(self) -> str:
         if self.assembly is None or not any(load.id == PAYLOAD for load in self.assembly.loads):
@@ -515,11 +583,8 @@ class Viewport(QFrame):
         return self.assembly.load(PAYLOAD).member
 
     def _carrier_matrix(self) -> np.ndarray:
-        """Where the member that carries the payload sits in assembly axes. The first member doesn't move."""
-        carrier = self._carrier_id()
-        if carrier == FIRST_MEMBER or not self.assembly.has_member(carrier):
-            return np.eye(4)
-        return self.assembly.member(carrier).matrix()
+        """Where the member that carries the payload sits in assembly axes."""
+        return self._member_matrix(self._carrier_id())
 
     def _carried(self, local: ArrayLike) -> np.ndarray:
         """A place in the carrying member's axes, in assembly axes."""
@@ -530,12 +595,25 @@ class Viewport(QFrame):
         """The corners of each drawn added member, placed in the room with this pose."""
         if self.assembly is None:
             return []
-        return [self._box_points() @ (pose[:3, :3] @ m.turn).T + pose[:3, :3] @ m.position + pose[:3, 3]
-                for m in self.assembly.members if m.id in self.member_actors and m.visible]
+        return [
+            self._box_points(self.assembly.geometry_of(m)) @ (pose[:3, :3] @ m.turn).T
+            + pose[:3, :3] @ m.position + pose[:3, 3]
+            for m in self.assembly.members if m.id in self.member_actors and m.visible
+        ]
+
+    def _peak_member_visible(self) -> bool:
+        peak = self._heatmap_peak
+        if peak is None or not peak.member or self.assembly is None or not self.assembly.has_member(peak.member):
+            return True
+        return self.assembly.member(peak.member).visible
 
     def _update_peak_marker(self) -> None:
         """Place the red sphere and label at the current peak-stress vertex."""
         if self._heatmap_peak is None or self.arm is None:
+            return
+        if not self._peak_member_visible():
+            self._peak_marker.SetVisibility(False)
+            self._peak_label.SetVisibility(False)
             return
         radius = self._marker(0.015, 0.017)
         room_place = self._to_room(self._heatmap_peak.location)
@@ -543,20 +621,36 @@ class Viewport(QFrame):
         self._peak_marker.SetVisibility(True)
         self._peak_label.SetVisibility(True)
         self._peak_label.put(room_place, (14 * self.devicePixelRatioF(), 0))
+        if self._heatmap_mode == HeatmapMode.SIGNED_STRESS:
+            sign = "+" if self._heatmap_peak.value > 0 else "−" if self._heatmap_peak.value < 0 else ""
+            peak_text = f"{sign}{mpa(abs(self._heatmap_peak.value))}"
+        else:
+            peak_text = mpa(abs(self._heatmap_peak.value))
         self._peak_label.actor.SetInput(
-            f" Peak {mpa(abs(self._heatmap_peak.value))} \n SF {safety_text(self._heatmap_peak.safety_factor)} ")
+            f" Peak {peak_text} \n SF {safety_text(self._heatmap_peak.safety_factor)} ")
 
     def _update_heatmap_info(self) -> None:
         """Refresh the overlay that names the peak stress vertex and safety factor."""
         if self._heatmap_peak is None:
             return
         peak = self._heatmap_peak
-        where = f"in {peak.member}, {peak.along * 1000:.1f} mm along it" if peak.member \
+        hidden = " (hidden)" if not self._peak_member_visible() else ""
+        where = f"in {peak.member}{hidden}, {peak.along * 1000:.1f} mm along it" if peak.member \
             else f"{peak.along * 1000:.1f} mm along the arm"
-        low = "red is a low safety factor" if self._heatmap_mode == HeatmapMode.SAFETY_FACTOR else "blue is low stress"
+        if self._heatmap_mode == HeatmapMode.SAFETY_FACTOR:
+            low = "red is a low safety factor"
+            peak_desc = f"Peak stress {mpa(abs(peak.value))}"
+        elif self._heatmap_mode == HeatmapMode.SIGNED_STRESS:
+            low = "red is tension (+), blue is compression (−)"
+            kind = "tension" if peak.value > 0 else "compression" if peak.value < 0 else "zero"
+            sign = "+" if peak.value > 0 else "−" if peak.value < 0 else ""
+            peak_desc = f"Peak normal stress {sign}{mpa(abs(peak.value))} ({kind})"
+        else:
+            low = "blue is low stress"
+            peak_desc = f"Peak stress {mpa(abs(peak.value))}"
         scale = "\nOne scale for every member" if peak.member else ""
         self._heatmap_info.setText(
-            f"Peak stress {mpa(abs(peak.value))}, {where}{scale}\n"
+            f"{peak_desc}, {where}{scale}\n"
             f"Lowest safety factor {safety_text(peak.safety_factor)}\n"
             f"Beam-model estimate: {low}, not missing data"
             + (f"\nFactors of {self._heatmap_cap:.0f} or more show at the top of the scale"
@@ -589,6 +683,10 @@ class Viewport(QFrame):
         self.payload.user_matrix = placed(np.eye(3) * self._payload_radius(), self.payload_place)
         pivot = self._to_room(self._inputs.pivot_position)
         self.pivot_dot.user_matrix = placed(np.eye(3) * self._marker(0.011, 0.0125), pivot)
+        if self.assembly is not None and self.joint_actors:
+            joint_size = self._marker(0.013, 0.015)
+            for joint_id, (dot, _) in self.joint_actors.items():
+                dot.user_matrix = placed(np.eye(3) * joint_size, self._to_room(self.assembly.joint(joint_id).position))
         if self._heatmap_peak is not None:
             place = self._to_room(self._heatmap_peak.location)
             self._peak_marker.user_matrix = placed(np.eye(3) * self._marker(0.015, 0.017), place)
@@ -608,10 +706,11 @@ class Viewport(QFrame):
         ends += [((xs[0], floor, z), (xs[-1], floor, z)) for z in zs]
         self._grid_lines.copy_from(pv.line_segments_from_points(np.array(ends, dtype=float).reshape(-1, 3)))
 
-    def _box_points(self) -> np.ndarray:
-        """Points along the four long edges of the box around the arm, in arm axes."""
-        x, z = self.arm["width"] / 2, self.arm["depth"] / 2
-        along = np.linspace(0, self.arm["arm_length"], 5)
+    def _box_points(self, arm: Arm | None = None) -> np.ndarray:
+        """Points along the four long edges of the box around an arm geometry, in its own axes."""
+        target = self.arm if arm is None else arm
+        x, z = target["width"] / 2, target["depth"] / 2
+        along = np.linspace(0, target["arm_length"], 5)
         return np.array([[i, j, k] for i in (-x, x) for j in along for k in (-z, z)])
 
     def _pivot_line_ends(self) -> tuple[np.ndarray, np.ndarray]:
@@ -643,12 +742,18 @@ class Viewport(QFrame):
         start, direction = turn.T @ (start - shift), turn.T @ direction   # in assembly axes
         hits = []
         if self.arm_actor.GetVisibility():
-            hits.append((ray_intersect_arm(self.arm, start, direction), np.eye(3), np.zeros(3), "arm"))
+            m1_matrix = self._member_matrix(FIRST_MEMBER)
+            m1_spin, m1_pos = m1_matrix[:3, :3], m1_matrix[:3, 3]
+            hits.append((
+                ray_intersect_arm(self.arm, m1_spin.T @ (start - m1_pos), m1_spin.T @ direction),
+                m1_spin, m1_pos, "arm",
+            ))
         for member_id in self.member_actors:
             member = self.assembly.member(member_id)
             if member.visible:
                 spin = member.turn
-                hit = ray_intersect_arm(self.arm, spin.T @ (start - member.position), spin.T @ direction)
+                member_arm = self.assembly.geometry_of(member)
+                hit = ray_intersect_arm(member_arm, spin.T @ (start - member.position), spin.T @ direction)
                 hits.append((hit, spin, np.asarray(member.position), f"member:{member_id}"))
         hits = [(np.linalg.norm(spin @ hit + offset - start), key) for hit, spin, offset, key in hits if hit is not None]
         return min(hits)[1] if hits else None
@@ -672,6 +777,18 @@ class Viewport(QFrame):
             if self.arm is not None:
                 self.draw()
 
+    def set_joint_edit(self, joint_id: str | None, moving: set[str] | None = None, draw: bool = True) -> None:
+        """Highlight the active joint axis and the downstream members rotating during angle preview."""
+        moving_set = set(moving) if moving else set()
+        if joint_id == self._edit_joint and moving_set == self._edit_moving:
+            return
+        self._edit_joint = joint_id
+        self._edit_moving = moving_set
+        self._place_parts()
+        self._paint_parts()
+        if draw and self.arm is not None:
+            self.draw()
+
     def _describe(self, part: str) -> str:
         inputs, arm = self._inputs, self.arm
         if part == "arm":
@@ -679,7 +796,8 @@ class Viewport(QFrame):
             title = "Arm member"
         elif part.startswith("member:"):
             member = self.assembly.member(part.split(":")[1])
-            body = f"{member.id} · {arm['arm_length'] * 1000:.1f} mm long · {member.material}"
+            member_arm = self.assembly.geometry_of(member)
+            body = f"{member.id} · {member_arm['arm_length'] * 1000:.1f} mm long · {member.material}"
             title = member.name
         elif part.startswith("joint:"):
             joint = self.assembly.joint(part.split(":")[1])
@@ -711,7 +829,15 @@ class Viewport(QFrame):
         parts += [(f"member:{i}", "member", actor, MEMBER_COLOUR) for i, actor in self.member_actors.items()]
         parts += [(f"joint:{i}", "joint", actor, JOINT_COLOUR) for i, pair in self.joint_actors.items() for actor in pair]
         for key, kind, actor, plain in parts:
-            actor.prop.color = SELECTED[kind] if key == self._selected else HOVER[kind] if key == self._hover else plain
+            if self._edit_joint is not None and key == f"joint:{self._edit_joint}":
+                actor.prop.color = EDIT_JOINT_COLOUR
+            elif self._edit_joint is not None and (
+                (key == "arm" and FIRST_MEMBER in self._edit_moving)
+                or (key.startswith("member:") and key.partition(":")[2] in self._edit_moving)
+            ):
+                actor.prop.color = EDIT_MOVING_COLOUR
+            else:
+                actor.prop.color = SELECTED[kind] if key == self._selected else HOVER[kind] if key == self._hover else plain
 
     # -------------------- Dragging the payload --------------------
 
@@ -751,11 +877,17 @@ class Viewport(QFrame):
         placing = self.pose @ self._carrier_matrix()
         turn, shift = placing[:3, :3], placing[:3, 3]
         start, direction = turn.T @ (start - shift), turn.T @ direction
-        place = ray_intersect_arm(self.arm, start, direction)
+        carrier = self._carrier_id()
+        carrier_arm = (
+            self.assembly.geometry_of(self.assembly.member(carrier))
+            if self.assembly is not None and self.assembly.has_member(carrier)
+            else self.arm
+        )
+        place = ray_intersect_arm(carrier_arm, start, direction)
         if place is None:
             # Keep the depth it has, measured along the arm axis that faces the viewer most.
             facing = int(np.argmax(np.abs(direction)))
-            depth = self._inputs.payload_on(self.arm)[facing] - start[facing]
+            depth = self._inputs.payload_on(carrier_arm)[facing] - start[facing]
             place = start + direction * (depth / direction[facing])
         self.payload_moved.emit(place)
 
@@ -1090,10 +1222,20 @@ def _from_trackpad(event: QWheelEvent) -> bool:
     return event.phase() != Qt.ScrollPhase.NoScrollPhase
 
 
-def _assembly_peak(result: Any, heatmap: StressHeatmap, angle_deg: float) -> StressPeak | None:
+def _polydata_for(arm: Arm) -> pv.PolyData:
+    """Build a PolyData with smooth vertex normals while preserving exact STL vertex indexing."""
+    mesh = pv.PolyData.from_regular_faces(arm["vertices"], arm["faces"])
+    mesh.compute_normals(cell_normals=False, point_normals=True, split_vertices=False, inplace=True)
+    return mesh
+
+
+def _assembly_peak(
+    result: Any, heatmaps: StressHeatmap | dict[str, StressHeatmap], angle_deg: float,
+) -> StressPeak | None:
     """The vertex with the largest stress in any member, from that member's own result, in assembly axes."""
     best = None
     for member in result.assembly.members:
+        heatmap = heatmaps[member.id] if isinstance(heatmaps, dict) else heatmaps
         sigma = heatmap.member_values(getattr(result.members.get(member.id), "bending", None), 0.0, angle_deg,
                                       HeatmapMode.NORMAL_STRESS)
         if not np.isfinite(sigma).any():

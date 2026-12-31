@@ -1006,6 +1006,74 @@ def test_leaving_or_running_while_adjusting_keeps_the_saved_angle(window: MainWi
         assert window._editing is None and window.assembly.joint("J1").angle == 0
 
 
+def test_a_free_revolute_joint_can_be_previewed_and_saved_while_staying_free(window: MainWindow) -> None:
+    put_pivot_on_the_arm(window)
+    add_member(window)
+    window.select("joint:J1")
+    window.joint_held.setChecked(False)
+    assert window.angle_button.isEnabled(), "free revolute joints can be previewed and positioned too"
+    before = np.asarray(window.viewport.member_actors["M2"].user_matrix).copy()
+
+    QTest.mouseClick(window.angle_button, LEFT)
+    window.angle_slider.setValue(35)
+    assert not np.allclose(np.asarray(window.viewport.member_actors["M2"].user_matrix), before)
+    assert window.assembly.joint("J1").angle == 0, "preview does not mutate the assembly"
+
+    QTest.mouseClick(window.angle_save, LEFT)
+    assert window.assembly.joint("J1").angle == 35 and not window.assembly.joint("J1").held
+    assert window.sim_state() == mw.INCOMPLETE
+    window.on_run()
+    assert window.assembly_run is None and "Unstable" in window.messages[-1][1]
+
+
+def test_previewing_a_joint_hides_stale_heatmap_and_cancel_restores_it(window: MainWindow) -> None:
+    put_pivot_on_the_arm(window)
+    add_member(window)
+    window.on_run()
+    window.heatmap_checkbox.setChecked(True)
+    view = window.viewport
+    assert view.heatmap_shown and view._peak_marker.GetVisibility()
+
+    window.select("joint:J1")
+    QTest.mouseClick(window.angle_button, LEFT)
+    window.angle_slider.setValue(45)
+    assert not view.heatmap_shown and not view._peak_marker.GetVisibility()
+    assert view._edit_joint == "J1" and view._edit_moving == {"M2"}
+
+    QTest.mouseClick(window.angle_cancel, LEFT)
+    assert view.heatmap_shown and view._peak_marker.GetVisibility()
+    assert view._edit_joint is None and not view._edit_moving
+
+    QTest.mouseClick(window.angle_button, LEFT)
+    window.angle_slider.setValue(30)
+    QTest.mouseClick(window.angle_save, LEFT)
+    assert not view.heatmap_shown and view._edit_joint is None
+    window.heatmap_checkbox.setChecked(False)
+
+
+def test_switching_a_joint_to_fixed_resets_its_saved_angle(window: MainWindow) -> None:
+    add_member(window)
+    window.select("joint:J1")
+    QTest.mouseClick(window.angle_button, LEFT)
+    window.angle_slider.setValue(40)
+    QTest.mouseClick(window.angle_save, LEFT)
+    assert window.assembly.joint("J1").angle == 40
+    window.joint_kind.setCurrentIndex(window.joint_kind.findData(mw.FIXED))
+    assert window.assembly.joint("J1").angle == 0.0 and not window.angle_button.isEnabled()
+    window.joint_kind.setCurrentIndex(window.joint_kind.findData(mw.REVOLUTE))
+    assert window.assembly.joint("J1").angle == 0.0 and window.angle_button.isEnabled()
+
+
+def test_gui_checks_validate_the_posed_assembly(window: MainWindow) -> None:
+    add_member(window)
+    window.on_add_joint()   # J2 fixed between M1 and M2
+    window.select("joint:J1")
+    QTest.mouseClick(window.angle_button, LEFT)
+    window.angle_slider.setValue(30)
+    QTest.mouseClick(window.angle_save, LEFT)
+    assert window.issues() == mw.validate(mw.posed(window.assembly))
+
+
 def test_the_payload_rides_on_the_member_that_carries_it(window: MainWindow) -> None:
     add_member(window)
     window.select("payload")
@@ -1089,3 +1157,80 @@ def test_a_member_without_a_result_is_grey_not_a_copy(window: MainWindow) -> Non
     assert np.isfinite(window.viewport.mesh.point_data[MEMBER_ARRAY + "M1"]).all()
     window.viewport.hide_heatmap()
     assert not any(name.startswith(MEMBER_ARRAY) for name in window.viewport.mesh.point_data.keys())
+
+
+def test_signed_normal_stress_mode_shows_tension_and_compression_on_both_members(window: MainWindow) -> None:
+    from visualisation.stress_heatmap import MEMBER_ARRAY
+
+    put_pivot_on_the_arm(window)
+    add_member(window)
+    window.payload_member.setCurrentText("M2")
+    window.member_rotation[2].setValue(-35)
+    window.on_run()
+    window.heatmap_checkbox.setChecked(True)
+    window.heatmap_mode.setCurrentIndex(2)   # Normal stress (σ)
+
+    view = window.viewport
+    assert view._heatmap_scalar_bar.GetTitle() == "Normal stress (MPa)"
+    low, high = view.arm_actor.GetMapper().GetScalarRange()
+    assert low == pytest.approx(-high) and high > 0
+    assert tuple(np.round(view.member_actors["M2"].GetMapper().GetScalarRange(), 9)) == tuple(
+        np.round((low, high), 9))
+    for member_id in ("M1", "M2"):
+        vals = view.mesh.point_data[MEMBER_ARRAY + member_id]
+        assert np.nanmin(vals) < 0 < np.nanmax(vals), f"{member_id} shows both compression and tension"
+    lut = view.arm_actor.GetMapper().GetLookupTable()
+    pos_rgb, neg_rgb = np.array(lut.map_value(high)[:3]), np.array(lut.map_value(low)[:3])
+    assert pos_rgb[0] > 0.8 and pos_rgb[2] < 0.3, "tension (+) is red"
+    assert neg_rgb[2] > 0.8 and neg_rgb[0] < 0.3, "compression (-) is blue"
+    window.heatmap_mode.setCurrentIndex(0)
+    window.heatmap_checkbox.setChecked(False)
+
+
+def test_hiding_peak_member_hides_peak_marker_without_losing_scale(window: MainWindow) -> None:
+    put_pivot_on_the_arm(window)
+    add_member(window)
+    window.on_run()
+    window.heatmap_checkbox.setChecked(True)
+    view = window.viewport
+    peak_member = view._heatmap_peak.member
+    key = "arm" if peak_member == "M1" else f"member:{peak_member}"
+    assert view._peak_marker.GetVisibility()
+
+    window.tree.items[key].setCheckState(0, Qt.CheckState.Unchecked)
+    assert not view._peak_marker.GetVisibility() and not view._peak_label.actor.GetVisibility()
+    assert "(hidden)" in view._heatmap_info.text()
+
+    window.tree.items[key].setCheckState(0, Qt.CheckState.Checked)
+    assert view._peak_marker.GetVisibility()
+    window.heatmap_checkbox.setChecked(False)
+
+
+def test_assembly_with_two_different_geometries_renders_independent_heatmaps(window: MainWindow, tmp_path: Path) -> None:
+    from visualisation.stress_heatmap import MEMBER_ARRAY
+
+    put_pivot_on_the_arm(window)
+    add_member(window)
+    short_stl = tmp_path / "short_channel.stl"
+    channel(0.0254, 0.014, 0.0016, 0.2).export(short_stl)
+    short_arm = geometry.load_arm(short_stl, units="m")
+    window.assembly.geometries["short"] = short_arm
+    length, depth = window.arm["arm_length"], window.arm["depth"]
+    window.assembly.update(window.assembly.member("M2"), geometry="short", position=(0, length, depth))
+    window.assembly.update(window.assembly.joint("J1"), position=(0, length, depth / 2))
+    window.payload_member.setCurrentText("M2")
+    window.on_assembly_changed()
+    window.on_run()
+    window.heatmap_checkbox.setChecked(True)
+
+    view, result = window.viewport, window.assembly_run.result
+    m2_mesh = view.member_actors["M2"].mapper.dataset
+    assert m2_mesh is not view.mesh and m2_mesh.n_points == len(short_arm["vertices"])
+    assert np.isfinite(m2_mesh.point_data[MEMBER_ARRAY + "M2"]).all()
+    assert np.nanmax(m2_mesh.point_data[MEMBER_ARRAY + "M2"]) == pytest.approx(
+        result.member_stress("M2", window.angle) / 1e6, rel=0.05)
+    assert tuple(np.round(view.arm_actor.GetMapper().GetScalarRange(), 9)) == tuple(
+        np.round(view.member_actors["M2"].GetMapper().GetScalarRange(), 9))
+
+    window.heatmap_checkbox.setChecked(False)
+    assert not any(name.startswith(MEMBER_ARRAY) for name in m2_mesh.point_data.keys())

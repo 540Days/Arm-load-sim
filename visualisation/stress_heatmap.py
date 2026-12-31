@@ -51,22 +51,32 @@ SCALE = ("#2457D6", "#5AB4F0", "#3FBF68", "#F2D33C", "#E23D2E")
 MISSING_COLOUR = "#5A5F6A"
 STRESS_CMAP: Colormap = LinearSegmentedColormap.from_list("stress", SCALE, N=256).with_extremes(bad=MISSING_COLOUR)
 SAFETY_CMAP: Colormap = STRESS_CMAP.reversed()
+# Signed normal stress: compression (-) is blue, zero is neutral light slate, tension (+) is red.
+SIGNED_SCALE = ("#2457D6", "#64B5F6", "#D2D9E3", "#F48B6C", "#E23D2E")
+SIGNED_CMAP: Colormap = LinearSegmentedColormap.from_list("signed_stress", SIGNED_SCALE, N=256).with_extremes(
+    bad=MISSING_COLOUR)
 
 # Stress is shown by its size, so tension and compression look the same. The title says so, in plain
 # letters: VTK turns "|σ|" into maths text and drops the bars.
 STRESS_TITLE = "Stress size (MPa)"
+SIGNED_TITLE = "Normal stress (MPa)"
 SAFETY_TITLE = "Safety factor"
 
 
 def display_values(values: np.ndarray, mode: "HeatmapMode") -> tuple[np.ndarray, tuple[float, float], bool]:
     """What the colours show, their range, and whether the top is capped. Shared by the 3D view
-    and the section view. Only the drawing changes: stress becomes its size in MPa, and safety
-    factors past the top of the range are drawn at the top. Missing values stay missing.
+    and the section view. Only the drawing changes: stress becomes MPa (magnitude or signed), and
+    safety factors past the top of the range are drawn at the top. Missing values stay missing.
     """
     if mode == HeatmapMode.NORMAL_STRESS:
         shown = np.abs(values) / 1e6
         top = np.nanmax(shown) if np.isfinite(shown).any() else 0.0
         return shown, (0.0, max(float(top), MIN_STRESS_PLOT / 1e6)), False
+    if mode == HeatmapMode.SIGNED_STRESS:
+        shown = values / 1e6
+        finite = shown[np.isfinite(shown)]
+        top = max(float(np.abs(finite).max()) if finite.size else 0.0, MIN_STRESS_PLOT / 1e6)
+        return shown, (-top, top), False
     low, high = safety_display_range(values)
     capped = bool((values[~np.isnan(values)] > high).any())
     return np.where(np.isnan(values), np.nan, np.clip(values, low, high)), (low, high), capped
@@ -83,14 +93,18 @@ def safety_display_range(values: np.ndarray) -> tuple[float, float]:
         # No stress anywhere: everything shows at the safe top of the scale, not at 1.
         return SAFE_ENOUGH, 10.0 * SAFE_ENOUGH
     lo = min(float(np.nanmin(finite)), SAFE_ENOUGH)
-    hi = float(np.nanmax(finite))
-    return lo, min(hi, max(lo * 10.0, SAFETY_DISPLAY_CAP))
+    cap = max(lo * 10.0, SAFETY_DISPLAY_CAP) if lo > 0 else SAFETY_DISPLAY_CAP
+    hi = min(float(np.nanmax(finite)), cap)
+    if hi <= lo:
+        hi = cap if cap > lo else lo + 1.0
+    return lo, hi
 
 
 class HeatmapMode(Enum):
     """What the colour scale represents."""
 
     NORMAL_STRESS = "normal stress"
+    SIGNED_STRESS = "signed normal stress"
     SAFETY_FACTOR = "safety factor"
 
 
@@ -183,7 +197,7 @@ class StressHeatmap:
         if bending_pair is None or np.shape(bending_pair) != expected or not np.isfinite(bending_pair).all():
             return np.full(len(self.vertices), np.nan)
         sigma = self.stress_from(bending_pair, angle_deg)
-        if mode == HeatmapMode.NORMAL_STRESS:
+        if mode in (HeatmapMode.NORMAL_STRESS, HeatmapMode.SIGNED_STRESS):
             return sigma
         with np.errstate(divide="ignore", invalid="ignore"):
             return np.where(np.abs(sigma) > 0, yield_stress / np.abs(sigma), math.inf)
@@ -215,7 +229,7 @@ class StressHeatmap:
     ) -> np.ndarray:
         """Return the scalar array to attach to the mesh for the chosen mode."""
         self.compute(inputs, beam, angle_deg)
-        if mode == HeatmapMode.NORMAL_STRESS:
+        if mode in (HeatmapMode.NORMAL_STRESS, HeatmapMode.SIGNED_STRESS):
             return self._signed_stress.copy()
         if mode == HeatmapMode.SAFETY_FACTOR:
             return self.safety_factors()
@@ -321,7 +335,11 @@ class StressHeatmap:
         if scalar_bar is not None:
             scalar_bar.SetVisibility(False)
         for name in [*mesh.point_data.keys()]:
-            if name in (HeatmapMode.NORMAL_STRESS.value, HeatmapMode.SAFETY_FACTOR.value) or name.startswith(MEMBER_ARRAY):
+            if name in (
+                HeatmapMode.NORMAL_STRESS.value,
+                HeatmapMode.SIGNED_STRESS.value,
+                HeatmapMode.SAFETY_FACTOR.value,
+            ) or name.startswith(MEMBER_ARRAY):
                 del mesh.point_data[name]
         mesh.point_data.active_scalars_name = None
 
@@ -344,7 +362,12 @@ MEMBER_ARRAY = "member stress "   # the point array for each member is this plus
 
 
 def lookup_table(mode: HeatmapMode, scalar_range: tuple[float, float]) -> pv.LookupTable:
-    lut = pv.LookupTable(cmap=STRESS_CMAP if mode == HeatmapMode.NORMAL_STRESS else SAFETY_CMAP)
+    cmap = (
+        STRESS_CMAP if mode == HeatmapMode.NORMAL_STRESS
+        else SIGNED_CMAP if mode == HeatmapMode.SIGNED_STRESS
+        else SAFETY_CMAP
+    )
+    lut = pv.LookupTable(cmap=cmap)
     lut.SetRange(*scalar_range)
     lut.nan_color = MISSING_COLOUR
     return lut
@@ -353,19 +376,24 @@ def lookup_table(mode: HeatmapMode, scalar_range: tuple[float, float]) -> pv.Loo
 def scalar_bar_for(plotter: pv.BasePlotter, lut: pv.LookupTable, mode: HeatmapMode,
                    scalar_range: tuple[float, float], has_missing: bool) -> Any:
     """The legend on the left of the 3D view: one for the arm, or one for every member together."""
-    stress = mode == HeatmapMode.NORMAL_STRESS
+    stress = mode in (HeatmapMode.NORMAL_STRESS, HeatmapMode.SIGNED_STRESS)
+    title = (
+        STRESS_TITLE if mode == HeatmapMode.NORMAL_STRESS
+        else SIGNED_TITLE if mode == HeatmapMode.SIGNED_STRESS
+        else SAFETY_TITLE
+    )
     return plotter.add_scalar_bar(
-            title=STRESS_TITLE if stress else SAFETY_TITLE,
+            title=title,
             lookup_table=lut,
             vertical=True,
             height=0.5,
             width=0.08,
-            position_x=0.02,
+            position_x=0.04,
             position_y=0.25,
             label_font_size=12,
             title_font_size=13,
             color="#E6E9EF",
-            fmt=f"%.{stress_digits(scalar_range[1]) if stress else 1}f",
+            fmt=f"%.{stress_digits(max(abs(scalar_range[0]), abs(scalar_range[1]))) if stress else 1}f",
             n_labels=5,
             bold=False,
             shadow=True,
@@ -381,7 +409,9 @@ def shared_scale(values: dict[str, np.ndarray], mode: HeatmapMode) -> tuple[dict
     """
     keys = list(values)
     if not keys:
-        return {}, (0.0, MIN_STRESS_PLOT / 1e6), False
+        floor = MIN_STRESS_PLOT / 1e6
+        default_range = (-floor, floor) if mode == HeatmapMode.SIGNED_STRESS else (0.0, floor)
+        return {}, default_range, False
     shown, scalar_range, capped = display_values(np.concatenate([values[k] for k in keys]), mode)
     pieces = np.split(shown, np.cumsum([len(values[k]) for k in keys])[:-1])
     return dict(zip(keys, pieces)), scalar_range, capped

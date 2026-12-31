@@ -257,3 +257,59 @@ def test_missing_or_broken_member_results_show_as_missing_without_crashing(save_
     assert shown["M1"] == pytest.approx(0.0), "zero stress is the bottom of the scale, not missing"
     no_stress = heatmap.member_values(np.zeros_like(result.members["M1"].bending), 1.0, 0, HeatmapMode.SAFETY_FACTOR)
     assert np.isinf(no_stress).all() and display_values(no_stress, HeatmapMode.SAFETY_FACTOR)[1][0] > 0
+
+
+def test_signed_normal_stress_is_symmetric_and_separates_tension_and_compression() -> None:
+    from visualisation.stress_heatmap import SIGNED_CMAP
+
+    signed = np.array([-40e6, 0.0, 25e6, np.nan])
+    shown, (low, high), capped = display_values(signed, HeatmapMode.SIGNED_STRESS)
+    assert shown[:3] == pytest.approx([-40.0, 0.0, 25.0]) and np.isnan(shown[3])
+    assert (low, high) == pytest.approx((-40.0, 40.0)) and not capped
+
+    neg_col, zero_col, pos_col = (np.array(SIGNED_CMAP(x)[:3]) for x in (0.0, 0.5, 1.0))
+    assert neg_col[2] > 0.7 and neg_col[0] < 0.3, "compression (-) is blue"
+    assert pos_col[0] > 0.7 and pos_col[2] < 0.3, "tension (+) is red"
+    assert np.std(zero_col) < 0.1, "0 MPa is neutral"
+
+    parts, scale, _ = shared_scale(
+        {"M1": np.array([-40e6, 30e6]), "M2": np.array([-100e6, 80e6])},
+        HeatmapMode.SIGNED_STRESS,
+    )
+    assert scale == pytest.approx((-100.0, 100.0))
+    assert parts["M1"] == pytest.approx([-40.0, 30.0])
+    assert parts["M2"] == pytest.approx([-100.0, 80.0])
+
+
+def test_constant_safety_factor_never_collapses_colour_scale() -> None:
+    for value in (1.0, 20.0, 100.0, 250.0):
+        low, high = safety_display_range(np.full(8, value))
+        assert np.isfinite(low) and np.isfinite(high) and low < high
+
+
+def test_multi_geometry_assembly_members_get_independent_stress_on_one_scale(save_stl: Callable) -> None:
+    bar_a = load_arm(save_stl(box(0.024, 0.012, 0.3), "bar_a.stl"), units="m")
+    bar_b = load_arm(save_stl(box(0.016, 0.010, 0.15), "bar_b.stl"), units="m")
+    assembly = single_member(bar_a, "bar_a", (0, 0, 0), (0, 0.15, 0), 1.5)
+    assembly.geometries["bar_b"] = bar_b
+    assembly.add_member("bar_b", position=(0, 0.3, 0))
+    assembly.add_joint(FIXED, "M1", "M2", (0, 0.3, 0))
+    assembly.update(assembly.load("L1"), member="M2", position=(0, 0.15, 0))
+    result = solve_assembly(assembly)
+
+    raw = {
+        m.id: StressHeatmap(assembly.geometry_of(m)).member_values(
+            result.members[m.id].bending,
+            MATERIALS[m.material]["yield"],
+            0.0,
+            HeatmapMode.SIGNED_STRESS,
+        )
+        for m in assembly.members
+    }
+    for member_id, values in raw.items():
+        assert np.isfinite(values).all()
+        assert np.max(np.abs(values)) == pytest.approx(result.member_stress(member_id, 0.0), rel=1e-3)
+        assert values.min() < 0 < values.max(), "both tension and compression present"
+    shown, (lo, hi), _ = shared_scale(raw, HeatmapMode.SIGNED_STRESS)
+    assert lo == pytest.approx(-hi) and hi == pytest.approx(max(np.abs(v).max() for v in raw.values()) / 1e6)
+    assert np.max(np.abs(shown["M1"])) != pytest.approx(np.max(np.abs(shown["M2"])))

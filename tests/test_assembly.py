@@ -8,7 +8,16 @@ from Pynite import FEModel3D
 
 from conftest import box
 from simulation import materials
-from simulation.assembly import FIXED, GROUND, REVOLUTE, Assembly, posed, single_member
+from simulation.assembly import (
+    FIXED,
+    GROUND,
+    REVOLUTE,
+    Assembly,
+    downstream_of,
+    joint_in_loop,
+    posed,
+    single_member,
+)
 from simulation.assembly_solver import AssemblyError, _roll, solve_assembly
 from simulation.engine import Inputs, analyse_pose, motor_torque, solve_beam
 from simulation.geometry import Arm, closest_on_arm, gravity_in_arm, load_arm
@@ -336,3 +345,86 @@ def test_turning_a_held_elbow_changes_what_each_motor_holds(arm: Arm, elbow: flo
         assert result.joint_torque(joint_id, 0) == pytest.approx(-by_hand, rel=1e-4, abs=1e-5)
     assert not errors(validate(assembly)), "still held: turning it to an angle adds no freedom"
     assert abs(result.joint_torque("J1", 0)) > 0.01, "the held elbow resists turning, and says how hard"
+
+
+def test_previewing_never_mutates_assembly_or_accumulates_transforms(arm: Arm) -> None:
+    assembly = robot_arm(arm)
+    before_sig = assembly.signature()
+    direct = posed(assembly, {"J1": 35.0})
+    for angle in (10.0, -45.0, 120.0, -170.0, 0.0, 35.0):
+        latest = posed(assembly, {"J1": angle})
+    assert assembly.signature() == before_sig, "previewing never mutates the structural assembly"
+    assert assembly.joint("J1").angle == 0.0
+    for member_id in ("M1", "M2", "M3"):
+        assert latest.member(member_id).matrix() == pytest.approx(direct.member(member_id).matrix(), abs=1e-12)
+
+
+def test_free_revolute_joint_can_be_posed_and_stays_free_during_simulation(bar: Callable) -> None:
+    assembly = two_bars(bar, REVOLUTE, held=False, mass=0.5)
+    previewed = posed(assembly, {"J1": 30.0})
+    assert previewed.member("M1") == assembly.member("M1")
+    assert previewed.member("M2").matrix() != pytest.approx(assembly.member("M2").matrix())
+    assert assembly.joint("J1").angle == 0.0, "preview does not modify the saved angle"
+
+    # Saving the angle poses M2 at 30°, while J1 remains free (so unbraced, the solver still refuses it).
+    assembly.update(assembly.joint("J1"), angle=30.0)
+    assert assembly.joint("J1").turns and posed(assembly).member("M2") == previewed.member("M2")
+    with pytest.raises(AssemblyError, match="Unstable"):
+        solve_assembly(assembly)
+
+    # Restrained by a perpendicular held hinge on the posed pair, it solves in the 30° pose with zero torque on J1.
+    posed_m2 = posed(assembly).member("M2")
+    assembly.add_joint(REVOLUTE, "M1", "M2", posed_m2.to_assembly([0, 0.01, 0]), axis=(1, 0, 0), held=True)
+    result = solve_assembly(assembly)
+    assert result.assembly.member("M2").matrix() == pytest.approx(posed_m2.matrix(), abs=1e-9)
+    assert abs(result.joint_torque("J1", 0)) < 1e-6 * np.abs(result.joint_load("J2", 0)[3:]).max()
+
+
+def test_downstream_of_joint_in_loop_and_disconnected_subassembly(arm: Arm) -> None:
+    chain = robot_arm(arm)
+    assert downstream_of(chain, "J0") == set(), "shoulder sweep is separate from internal joint articulation"
+    assert downstream_of(chain, "J1") == {"M2", "M3"}
+    assert downstream_of(chain, "J2") == {"M3"}
+    assert not joint_in_loop(chain, "J1") and not joint_in_loop(chain, "J2")
+
+    # Shoulder joint J0 is never rotated by posed().
+    assert posed(chain, {"J0": 45.0}).member("M1") == chain.member("M1")
+
+    # Closed loop detection.
+    loop = robot_arm(arm)
+    loop.add_joint(FIXED, "M1", "M3", (0, 0.05, 0.02))
+    assert joint_in_loop(loop, "J1") and joint_in_loop(loop, "J2") and joint_in_loop(loop, "J3")
+
+    # Branching: turning one branch leaves the sibling branch stationary.
+    branched = single_member(arm, "arm", (0, 0, 0), (0, arm["arm_length"], 0), 0.2)
+    branched.add_member("arm", position=(0, 0.2, 0.014))
+    branched.add_member("arm", position=(0, 0.2, -0.014))
+    branched.add_joint(REVOLUTE, "M1", "M2", (0, 0.2, 0.007), held=True)
+    branched.add_joint(REVOLUTE, "M1", "M3", (0, 0.2, -0.007), held=True)
+    assert downstream_of(branched, "J1") == {"M2"} and downstream_of(branched, "J2") == {"M3"}
+    turned = posed(branched, {"J1": 40.0})
+    assert turned.member("M3") == branched.member("M3") and turned.member("M2") != branched.member("M2")
+
+    # Disconnected subassembly still articulates around its internal joint.
+    m4 = branched.add_member("arm", position=(0.2, 0, 0))
+    m5 = branched.add_member("arm", position=(0.2, arm["arm_length"], 0.014))
+    disc = branched.add_joint(REVOLUTE, m4.id, m5.id, (0.2, arm["arm_length"], 0.007), held=False)
+    assert downstream_of(branched, disc.id) == {m5.id}
+    disc_posed = posed(branched, {disc.id: 25.0})
+    assert disc_posed.member(m4.id) == m4 and disc_posed.member(m5.id) != m5
+
+
+@pytest.mark.parametrize("angle", [-90.0, 90.0])
+def test_posing_at_90_degree_y_rotation_emits_no_gimbal_lock_warning(arm: Arm, angle: float) -> None:
+    import warnings
+    from scipy.spatial.transform import Rotation
+
+    assembly = single_member(arm, "arm", (0, 0, 0), (0, arm["arm_length"], 0), 0.2)
+    assembly.add_member("arm", position=(0, arm["arm_length"], 0))
+    assembly.add_joint(REVOLUTE, "M1", "M2", (0, arm["arm_length"], 0), axis=(0, 1, 0), held=True)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        turned = posed(assembly, {"J1": angle})
+    assert not caught
+    expected = Rotation.from_rotvec(np.array([0.0, 1.0, 0.0]) * np.radians(angle)).as_matrix()
+    assert turned.member("M2").turn == pytest.approx(expected, abs=1e-12)
